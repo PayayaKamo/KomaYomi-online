@@ -42,6 +42,8 @@ type Props = {
   onRedo: () => void;
   /** Panel id whose detail view is open, or null. */
   detailPanel: string | null;
+  detailBookmark?: React.ReactNode;
+  onDraftChange: (hasDraft: boolean) => void;
   onOpenDetail: (panelId: string) => void;
   onCloseDetail: () => void;
   /** Panel navigation that runs past a page edge; the shell lands on the neighbouring page. */
@@ -211,6 +213,8 @@ export function CompareTab({
   onUndo,
   onRedo,
   detailPanel,
+  detailBookmark,
+  onDraftChange,
   onOpenDetail,
   onCloseDetail,
   onStepPage,
@@ -252,6 +256,11 @@ export function CompareTab({
   const [noteOpen, setNoteOpen] = useState<Record<string, boolean>>({});
   const [noteEditId, setNoteEditId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
+  const hasDraft = !!noteEditId && noteDraft !== doc.notes.find((note) => note.id === noteEditId)?.text;
+  useEffect(() => {
+    onDraftChange(hasDraft);
+    return () => onDraftChange(false);
+  }, [hasDraft, onDraftChange]);
   useEffect(() => {
     setNoteOpen({});
     setNoteEditId(null);
@@ -1812,6 +1821,7 @@ export function CompareTab({
           doc={doc}
           page={page}
           panel={ordered[detailIndex]}
+          bookmark={detailBookmark}
           index={detailIndex}
           total={ordered.length}
           langs={activeLangs}

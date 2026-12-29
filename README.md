@@ -34,6 +34,7 @@ KomaYomi ships in four forms that share the same `.mnproj` project format, so a 
 
 - **Open `.mnproj` projects** — both `packaged` projects (images inside the archive) and `reference` projects (paths only). Attach the image folder during import or link it later.
 - **Resume reading** from the home page or **File → Recent**. The reader follows the saved page order and skips excluded pages and hidden chapters, including at volume boundaries.
+- **Bookmarks and review** let you revisit a page or panel, recall its meaning before showing notes, and compare editions side by side.
 - **Compare view** — several languages side by side, zoom and alignment helpers. Pages without panels are shown in full. On touch screens, switch languages using the tabs shared with Original view.
 - **Original view** — the untouched page image per language, with wheel zoom, drag and linked panes.
 - **Panel detail** — step through panels and pages, with the crop, notes and annotations for one panel. Panel steps skip pages without panels. Page steps and the `[` and `]` keys visit every visible page in the main reader.
@@ -54,6 +55,14 @@ KomaYomi ships in four forms that share the same `.mnproj` project format, so a 
 - **Download the project before switching devices.** The File menu (or the project dialog) can export a packaged `.mnproj` that you can open anywhere.
 - **Saving a page and downloading a project are separate actions.** Autosave finishes before navigation. In confirm mode the app asks before saving pending edits. Use **File → Save as project** (`Ctrl+Shift+S`) to download the latest project. Opening another project replaces the browser workspace after a successful import. A failed write leaves the previous workspace intact.
 - **One workspace is shared across tabs.** If another tab imports a different project, an older tab will reject page writes to prevent mixing projects. Copy any unsaved edits before reloading that tab.
+
+### Review bookmarked pages and panels
+
+Press **B** to bookmark the selected panel or, with no selection, the current page. Press **B** again to remove it. The panel detail view also has a bookmark button. Open **Bookmarks** in the toolbar or press **Shift+B** to save a whole page even when a panel is selected, name bookmarks, search them, or jump back to a drawing.
+
+Choose **Review due** or **Review all** to practise the filtered results. Try recalling the meaning from the artwork, then select **Show notes**. Panel cards show that panel's notes. Whole-page cards include all notes on the page. Use the language buttons to switch editions or **Side by side** to compare them.
+
+**Again** keeps a card due today and lets you retry it at the end of the round. **Remembered** schedules the next review after 1, 3, 7, 14, then 30 calendar days. Practising early keeps the current due date. Bookmarks and progress are stored in this browser for each project import, including in read mode. They are separate from the downloaded `.mnproj`. Reimporting a project starts a new set.
 
 ### Export vocabulary
 

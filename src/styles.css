@@ -170,7 +170,7 @@ code {
   flex: 0 0 var(--topbar-h);
   height: var(--topbar-h);
   display: grid;
-  grid-template-columns: minmax(0, 1.5fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto max-content;
   align-items: center;
   gap: 16px;
   padding: 0 14px;
@@ -3888,12 +3888,31 @@ body.pane-resizing * {
   }
 }
 
-/*
- * Tablets / small laptops: the top bar has more controls than fit on one line once the
- * breadcrumb and the save chip are both showing. Wrap it into two rows instead of
- * squeezing the crumb to a few pixels (which clipped the labels mid-word).
- */
-@media (max-width: 1180px) {
+/* Reserve room for the page controls and the bookmarks button in every locale. */
+@media (min-width: 1521px) {
+  .topbar {
+    gap: 10px;
+    padding-inline: 10px;
+  }
+  .tb-left,
+  .tb-right {
+    gap: 6px;
+  }
+  .tb-left .crumb {
+    flex: 1 1 auto;
+  }
+  .crumb-field {
+    min-width: 34px;
+  }
+  .tb-center .seg.big button {
+    padding-inline: 12px;
+  }
+  .tb-right .tb-select.wide {
+    width: 150px;
+  }
+}
+
+@media (max-width: 1520px) {
   :root {
     --topbar-h: 80px;
   }
@@ -3924,6 +3943,20 @@ body.pane-resizing * {
   }
 }
 
+@media (min-width: 721px) and (max-width: 920px) {
+  .tb-center .seg.big button {
+    padding-inline: 9px;
+  }
+  .tb-right .tb-select.wide {
+    min-width: 0;
+    width: 110px;
+  }
+  .tb-right,
+  .tb-left {
+    gap: 6px;
+  }
+}
+
 /* Phone: compress the top bar and toolbars further */
 @media (max-width: 720px) {
   :root {
@@ -3942,8 +3975,19 @@ body.pane-resizing * {
 
   .tb-left {
     flex: 1 1 auto;
+    gap: 4px;
     min-width: 0;
     overflow: hidden;
+  }
+
+  .tb-left .ro-chip {
+    display: none;
+  }
+
+  @media (max-width: 360px) {
+    .tb-left .save-state:not(.dirty) {
+      display: none;
+    }
   }
 
   .tb-right {
@@ -6269,6 +6313,23 @@ kbd {
 @media (max-width: 640px) {
   .pd-foot-label {
     display: none;
+  }
+
+  .pd-head,
+  .pd-nav {
+    gap: 5px;
+  }
+
+  .pd-head {
+    padding-inline: 6px;
+  }
+
+  .pd-title span {
+    display: none;
+  }
+
+  .pd-zoom-value {
+    min-width: 36px;
   }
 
   .pd-back span {

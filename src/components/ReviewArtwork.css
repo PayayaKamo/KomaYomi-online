@@ -1,0 +1,78 @@
+.review-artwork {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  height: min(41vh, 440px);
+  text-align: center;
+}
+
+.review-artwork-editions {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(min(100%, 180px), 1fr);
+  gap: 8px;
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+}
+
+.review-artwork-editions figure {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  margin: 0;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+  scroll-snap-align: center;
+}
+
+.review-artwork-editions figcaption {
+  font-size: 12px;
+  color: var(--text-2);
+  padding: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-artwork-stage {
+  flex: 1;
+  container-type: size;
+  display: grid;
+  place-items: center;
+}
+
+.review-artwork-stage > * {
+  grid-area: 1 / 1;
+}
+
+.review-artwork-crop {
+  position: relative;
+  overflow: hidden;
+}
+
+.review-artwork-controls {
+  display: flex;
+  flex: none;
+  gap: 5px;
+  overflow-x: auto;
+}
+
+.review-artwork-controls > :first-child {
+  margin-left: auto;
+}
+
+.review-artwork-controls > :last-child {
+  margin-right: auto;
+}
+
+@media (max-width: 600px) {
+  .review-artwork-editions:has(figure + figure) {
+    grid-auto-columns: minmax(85%, 1fr);
+  }
+}

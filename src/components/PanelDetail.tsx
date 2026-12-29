@@ -19,6 +19,7 @@ type Props = {
   doc: PageDoc;
   page: PageEntry;
   panel: Panel;
+  bookmark?: React.ReactNode;
   /** Zero-based position in reading order, and the number of panels on this page. */
   index: number;
   total: number;
@@ -61,6 +62,7 @@ export function PanelDetail({
   doc,
   page,
   panel,
+  bookmark,
   index,
   total,
   langs,
@@ -112,6 +114,7 @@ export function PanelDetail({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('.modal-backdrop')) return;
       const target = e.target as HTMLElement | null;
       if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -216,6 +219,7 @@ export function PanelDetail({
           </span>
         </div>
         <div className="pd-nav">
+          {bookmark}
           <div className="seg pd-zoom" role="group" aria-label={t('detail.zoomHint')}>
             <button
               type="button"
