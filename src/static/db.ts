@@ -154,9 +154,16 @@ export async function allPageKeys(): Promise<string[]> {
   return (await wrap(db.transaction(STORE_PAGES, 'readonly').objectStore(STORE_PAGES).getAllKeys())) as string[];
 }
 
-export async function allPageDocs<T>(): Promise<T[]> {
+/** Read ownership and pages in one snapshot, even if another tab imports the same page keys. */
+export async function allPageDocs<T>(expected: ProjectMeta | null): Promise<T[]> {
   const db = await openDb();
-  return wrap(db.transaction(STORE_PAGES, 'readonly').objectStore(STORE_PAGES).getAll() as IDBRequest<T[]>);
+  const tx = db.transaction([STORE_KV, STORE_PAGES], 'readonly');
+  const [current, pages] = await Promise.all([
+    wrap(tx.objectStore(STORE_KV).get('project') as IDBRequest<ProjectMeta | undefined>),
+    wrap(tx.objectStore(STORE_PAGES).getAll() as IDBRequest<T[]>),
+  ]);
+  assertSameWorkspace(expected, current);
+  return pages;
 }
 
 export async function putImage(record: ImageRecord): Promise<void> {

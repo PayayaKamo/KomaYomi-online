@@ -3,7 +3,7 @@ import type { NoteHit, NotesFilter, NotesIndex, VocabularyExport } from '../../s
 import { DEFAULT_NOTE_TYPE, type PageDoc } from '../types';
 import { t } from '../i18n';
 import { allPageDocs } from '../static/db';
-import { loadLibrary } from '../static/projectStore';
+import { loadLibrary, readMeta } from '../static/projectStore';
 import { applyGroupOrder, sortPanels, sourceDomain } from './geometry';
 import { noteTypeLabel } from './noteTypeLabel';
 
@@ -11,7 +11,8 @@ const readingOrder = new Intl.Collator('zh-Hans-CN', { numeric: true });
 
 /** Search saved documents once per request. Only the preview applies a display limit. */
 async function scanNotes(filter: NotesFilter): Promise<NotesIndex> {
-  const [docs, library] = await Promise.all([allPageDocs<PageDoc>(), loadLibrary()]);
+  const meta = await readMeta();
+  const [docs, library] = await Promise.all([allPageDocs<PageDoc>(meta), loadLibrary()]);
   const query = filter.q?.trim().toLowerCase();
   const notes: NoteHit[] = [];
   const chapters = new Map<string, NotesIndex['chapters'][number]>();

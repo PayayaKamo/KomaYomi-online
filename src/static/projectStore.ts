@@ -248,7 +248,7 @@ export async function loadLibrary(): Promise<Library | null> {
   const [raw, records, docs, preferred] = await Promise.all([
     kvGet<StoredLibrary>(KEY_LIBRARY),
     allImages(),
-    allPageDocs<PageDoc>(),
+    allPageDocs<PageDoc>(meta),
     kvGet<Lang[]>(KEY_LANG_ORDER),
   ]);
   if (meta !== cachedMeta) return loadLibrary();
@@ -610,7 +610,7 @@ export async function attachMissingImages(files: File[]): Promise<{
   }
   if (!added.length) return { library, added: 0, missingImages: missing.length };
 
-  const docs = await allPageDocs<PageDoc>();
+  const docs = await allPageDocs<PageDoc>(meta);
   if (cachedMeta !== meta) throw new WorkspaceChangedError();
   const urls = new Map(urlCache);
   try {
@@ -786,7 +786,7 @@ export async function buildProjectArchive(options: ExportProjectOptions = {}): P
   const [stored, records, docs, desktop, preferred] = await Promise.all([
     kvGet<StoredLibrary>(KEY_LIBRARY),
     allImages(),
-    allPageDocs<PageDoc>(),
+    allPageDocs<PageDoc>(meta),
     kvGet<Record<string, Uint8Array>>(KEY_DESKTOP_FILES),
     kvGet<Lang[]>(KEY_LANG_ORDER),
   ]);

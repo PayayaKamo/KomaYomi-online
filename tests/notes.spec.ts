@@ -68,6 +68,33 @@ async function downloadCsv(page: Page) {
   return readFile(await download.path(), 'utf8');
 }
 
+test('a stale tab cannot search, count tags or download vocabulary from a replacement project', async ({ page, context }) => {
+  await openNotes(page);
+  await overview(page);
+  await expect(status(page)).toContainText('Notes (4)');
+  const other = await context.newPage();
+  await openNotes(other, 1);
+  await page.bringToFront();
+
+  const downloads: string[] = [];
+  page.on('download', (file) => downloads.push(file.suggestedFilename()));
+  await page.getByRole('button', { name: 'Export vocabulary CSV' }).click();
+  await expect(page.getByRole('alert')).toContainText('Another tab replaced');
+  await page.locator('.search-input').fill('Bulk');
+  await expect(page.locator('.notes-search [role="alert"] button')).toBeVisible();
+  await expect(page.locator('.note-hit-text')).toHaveCount(0);
+  const tagError = await page.evaluate(async () => {
+    const { api } = await import(`${location.pathname}src/api.ts`);
+    return api.tags().then(() => null, (error: Error) => error.name);
+  });
+  expect(tagError).toBe('WorkspaceChangedError');
+  expect(downloads).toEqual([]);
+
+  await overview(other);
+  await expect(status(other)).toContainText('Notes (5)');
+  expect(await downloadCsv(other)).toContain('Bulk 0');
+});
+
 test('page filters, grouped panel numbers and recurring tags and sources match the displayed notes', async ({ page }) => {
   await openNotes(page);
   await overview(page);

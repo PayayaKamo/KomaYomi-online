@@ -326,7 +326,7 @@ export const api = {
   ): Promise<DetectResult & { lang?: string }> => unsupported(),
 
   tags: async (): Promise<{ tags: { tag: string; count: number }[] }> => {
-    const docs = await allPageDocs<PageDoc>();
+    const docs = await allPageDocs<PageDoc>(await readMeta());
     const counts = new Map<string, number>();
     for (const doc of docs) {
       for (const note of doc.notes ?? []) {
