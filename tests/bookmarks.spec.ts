@@ -51,7 +51,8 @@ async function open(page: Page) {
 
 const documents = (page: Page) => page.evaluate(async () => {
   const db = await import(location.pathname + 'src/static/db.ts');
-  return db.allPageDocs();
+  const { readMeta } = await import(location.pathname + 'src/static/projectStore.ts');
+  return db.allPageDocs(await readMeta());
 });
 
 test('bookmarks follow stable ids, support search, and stay with one import', async ({ page }) => {

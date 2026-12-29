@@ -805,7 +805,9 @@ export const en = {
   'outbox.retryTitle': 'Retry saving pending pages, including any current edits.',
 
   /* ---- installed app (offline / update) ---- */
-  'pwa.offline': 'Offline — cached pages and annotations still open',
+  'pwa.offline': 'Offline',
+  'pwa.cached': 'Ready for offline reading in this browser.',
+  'pwa.saveFirst': 'Update ready. Finish editing and save before reloading.',
   'pwa.updateReady': 'A new version is ready.',
   'pwa.reload': 'Reload',
 

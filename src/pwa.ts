@@ -1,11 +1,5 @@
-/**
- * Register the offline service worker for built apps only: the dev server serves
- * source modules, and caching them would keep stale code after an edit.
- */
-export function registerServiceWorker(): void {
-  if (!import.meta.env.PROD) return;
-  if (!('serviceWorker' in navigator)) return;
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').catch(() => undefined);
-  });
+/** Keep the worker and its control scope inside the deployed GitHub Pages project. */
+export function registerServiceWorker(): Promise<ServiceWorkerRegistration> {
+  const base = new URL(import.meta.env.BASE_URL, location.origin);
+  return navigator.serviceWorker.register(new URL('sw.js', base), { scope: base.href, updateViaCache: 'none' });
 }

@@ -800,7 +800,9 @@ export const ja = {
   'outbox.retryTitle': '現在の変更を含め、未保存のページの保存を再試行します。',
 
   /* ---- installed app (offline / update) ---- */
-  'pwa.offline': 'オフライン — キャッシュ済みのページと注釈は開けます',
+  'pwa.offline': 'オフライン',
+  'pwa.cached': 'このブラウザでオフラインでも読めます。',
+  'pwa.saveFirst': '新しいバージョンがあります。作業を終えて保存してから再読み込みしてください。',
   'pwa.updateReady': '新しいバージョンがあります。',
   'pwa.reload': '再読み込み',
 

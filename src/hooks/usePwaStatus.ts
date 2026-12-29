@@ -1,17 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { registerServiceWorker } from '../pwa';
 
-/**
- * Connectivity plus an installed-app upgrade hint. A new service worker is never
- * activated behind the user's back: reloading would drop unsaved annotations, so the
- * banner asks first and only then posts SKIP_WAITING.
- */
-export function usePwaStatus() {
+/** Only the tab which requested an upgrade may reload, and only while its editor is clean. */
+export function usePwaStatus(busy: boolean) {
   const [online, setOnline] = useState(() => navigator.onLine);
+  const [cached, setCached] = useState(false);
   const [updateReady, setUpdateReady] = useState(false);
+  const registration = useRef<ServiceWorkerRegistration>();
   const reloading = useRef(false);
+  const blocked = useRef(busy);
+
+  useLayoutEffect(() => {
+    blocked.current = busy;
+  }, [busy]);
 
   useEffect(() => {
-    const onOnline = () => setOnline(true);
+    const onOnline = () => {
+      setOnline(true);
+      void registration.current?.update().catch(() => undefined);
+    };
     const onOffline = () => setOnline(false);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
@@ -23,41 +30,52 @@ export function usePwaStatus() {
 
   useEffect(() => {
     if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
-    let alive = true;
-    void navigator.serviceWorker.ready.then((reg) => {
-      if (!alive) return;
-      // A worker already waiting means the previous visit left an upgrade on the shelf.
-      if (reg.waiting && navigator.serviceWorker.controller) setUpdateReady(true);
-      reg.addEventListener('updatefound', () => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const container = navigator.serviceWorker;
+    let controlled = false;
+
+    void registerServiceWorker().then((reg) => {
+      if (signal.aborted) return;
+      registration.current = reg;
+      controlled = !!reg.active && reg.active === container.controller;
+      setCached(controlled);
+      if (reg.waiting && controlled) setUpdateReady(true);
+      const watchInstall = () => {
         const worker = reg.installing;
-        if (!worker) return;
-        worker.addEventListener('statechange', () => {
-          if (worker.state === 'installed' && navigator.serviceWorker.controller) setUpdateReady(true);
-        });
-      });
+        worker?.addEventListener('statechange', () => {
+          if (worker.state === 'installed' && controlled) setUpdateReady(true);
+        }, { signal });
+      };
+      watchInstall();
+      reg.addEventListener('updatefound', watchInstall, { signal });
+      container.addEventListener('controllerchange', () => {
+        if (!container.controller) return;
+        if (controlled) {
+          if (reloading.current && !blocked.current) location.reload();
+          else setUpdateReady(true);
+        }
+        controlled = true;
+        setCached(true);
+      }, { signal });
+    }).catch(() => {
+      // Registration may be disabled or the network unavailable. The current app still works.
     });
-    const onController = () => {
-      if (reloading.current) location.reload();
-    };
-    navigator.serviceWorker.addEventListener('controllerchange', onController);
     return () => {
-      alive = false;
-      navigator.serviceWorker.removeEventListener('controllerchange', onController);
+      controller.abort();
+      registration.current = undefined;
     };
   }, []);
 
   const applyUpdate = useCallback(() => {
-    if (!('serviceWorker' in navigator)) return;
-    reloading.current = true;
-    void navigator.serviceWorker.ready
-      .then((reg) => {
-        if (reg.waiting) reg.waiting.postMessage('SKIP_WAITING');
-        else location.reload();
-      })
-      .catch(() => {
-        reloading.current = false;
-      });
+    if (blocked.current) return;
+    const waiting = registration.current?.waiting;
+    if (!waiting) location.reload();
+    else {
+      reloading.current = true;
+      waiting.postMessage('SKIP_WAITING');
+    }
   }, []);
 
-  return { online, updateReady, applyUpdate };
+  return { online, cached, updateReady, applyUpdate, dismiss: () => setUpdateReady(false) };
 }

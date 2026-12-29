@@ -823,6 +823,9 @@ code {
 
 /* Installed-app status: offline chip in the topbar, update prompt above the page. */
 .pwa-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 11px;
   color: var(--warn);
   background: rgba(224, 168, 60, 0.12);
@@ -832,12 +835,34 @@ code {
   white-space: nowrap;
 }
 
-.pwa-update {
-  top: 64px;
+/* The indicator shares a row with page navigation on desktop and language selectors on touch screens. */
+@media (min-width: 1521px) and (max-width: 1600px), (min-width: 721px) and (max-width: 980px), (max-width: 380px) {
+  .pwa-chip {
+    padding: 0;
+    border: none;
+    background: transparent;
+  }
+  .pwa-chip span {
+    display: none;
+  }
+}
+
+.welcome-hero .pwa-ready {
+  margin: 8px 0 0;
+  color: var(--ok);
+  font-size: 12px;
+}
+
+.banner.floating.pwa-update {
+  top: calc(var(--topbar-h) + 8px);
   bottom: auto;
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.pwa-update .btn {
+  flex-shrink: 0;
 }
 
 .body-area {
@@ -3943,7 +3968,7 @@ body.pane-resizing * {
   }
 }
 
-@media (min-width: 721px) and (max-width: 920px) {
+@media (min-width: 721px) and (max-width: 980px) {
   .tb-center .seg.big button {
     padding-inline: 9px;
   }
@@ -3954,6 +3979,12 @@ body.pane-resizing * {
   .tb-right,
   .tb-left {
     gap: 6px;
+  }
+  .tb-right:has(.pwa-chip) {
+    gap: 4px;
+  }
+  .topbar:has(.pwa-chip) .tb-center .seg.big button {
+    padding-inline: 6px;
   }
 }
 

@@ -19,6 +19,8 @@ Other scripts: `pnpm build` (type-check + static build into `dist/`), `pnpm prev
 
 Run `pnpm test` for the Playwright browser tests. They use installed Google Chrome by default and start an isolated Vite server on port 5193. To use Playwright's Chromium, run `pnpm exec playwright install chromium` and set `PLAYWRIGHT_CHANNEL=chromium` before running the tests. The tests use small local projects and do not download the demo.
 
+Run `pnpm test tests/offline.spec.ts` to check offline reopening and upgrades. This test builds two production versions and serves them under the Pages subpath on a temporary local port.
+
 ## The KomaYomi ecosystem
 
 KomaYomi ships in four forms that share the same `.mnproj` project format, so a project opened in one form can be exported and opened in another:
@@ -46,6 +48,16 @@ KomaYomi ships in four forms that share the same `.mnproj` project format, so a 
 - **Save** the open project back to `.mnproj`, packaged (with images) or reference (structure and notes only).
 
 ## Details
+
+### Read offline
+
+Open [KomaYomi Online](https://payayakamo.github.io/KomaYomi-online/) while connected and wait for **Ready for offline reading in this browser** on the home screen. Import your project and link any missing images before going offline. You can then revisit the same URL or open the installed app in the same browser profile. The first demo download needs a connection.
+
+The service worker caches only this build's HTML, JavaScript, CSS, manifest and icons. Projects and the optional demo archive stay in IndexedDB. Clearing site data or browser storage eviction can remove offline files, so keep a downloaded copy of your work.
+
+When a complete update is ready, finish edits, save notes and choose **Reload**. Other tabs keep their current work until you reload them. Closing all tabs also lets the next visit use the new version. An incomplete update leaves the previous build in place.
+
+To check locally, run `pnpm build` followed by `pnpm preview` and open the displayed localhost URL. Offline installation is enabled for production builds served over HTTPS or localhost. The development server skips registration.
 
 ### How data is stored
 
@@ -100,7 +112,7 @@ The online UI shares the desktop project format and implements reading, editing 
 
 `.github/workflows/deploy.yml` builds on every push to `main` and publishes `dist` with the official GitHub Pages actions. One-time setup in the repository: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
 
-The build is configured for the `/KomaYomi-online/` sub-path in `vite.config.ts`, which is what GitHub Pages uses for a project site. Change `base` there if you deploy under a different path or domain.
+The build is configured for the `/KomaYomi-online/` sub-path in `vite.config.ts`, which is what GitHub Pages uses for a project site. Change `base` there if you deploy under a different path on the same origin. Deploy the entire `dist/` directory, including the generated `sw.js`, without modifying the built files. The service worker checks each file against its build hash before activation.
 
 ### License
 

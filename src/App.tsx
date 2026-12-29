@@ -68,6 +68,7 @@ export default function App() {
     useBookmarks(workspace);
   const [noteDraft, setNoteDraft] = useState(false);
   const [inlineDraft, setInlineDraft] = useState(false);
+  const [scratchDraft, setScratchDraft] = useState(false);
   const [recent, setRecent] = useState<RecentPage[]>([]);
   const [focusLang, setFocusLang] = useState<Lang>();
   const sequence = useMemo(() => readingSequence(library), [library]);
@@ -196,7 +197,9 @@ export default function App() {
   const page = sel ? sequence.current(sel) : null;
   const pageState = usePage(page ? sel : null, readOnly);
   const outbox = useOutbox(pageState, readOnly);
-  const pwa = usePwaStatus();
+  const updateBlocked = !!(pageState.dirty || pageState.saving || noteDraft || inlineDraft || scratchDraft ||
+    demoState || projectTab || exportOpen || marksOpen || outbox.count || outbox.syncing);
+  const pwa = usePwaStatus(updateBlocked);
   const doc = sel && pageState.doc && selectionKey(pageState.doc) === selectionKey(sel) ? pageState.doc : null;
   useEffect(() => {
     if (!sel || !library || page) return;
@@ -799,7 +802,6 @@ export default function App() {
               {t('mode.readBadge')}
             </span>
           )}
-          {!pwa.online && <span className="pwa-chip">{t('pwa.offline')}</span>}
           {outbox.count > 0 && (
             <button
               type="button"
@@ -848,6 +850,15 @@ export default function App() {
         </div>
 
         <div className="tb-right">
+          {!pwa.online && (
+            <span className="pwa-chip" role="status" aria-label={t('pwa.offline')} title={t('pwa.offline')}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                <path d="M2 2l20 20M2 9a16 16 0 0 1 3-2m4-1.5A16 16 0 0 1 22 9M5 13a11 11 0 0 1 5-2.5m5 .5a11 11 0 0 1 4 2M8 17a6 6 0 0 1 8 0M12 21h.01" />
+              </svg>
+              <span>{t('pwa.offline')}</span>
+            </span>
+          )}
           {marksReady && (
             <button
               type="button"
@@ -992,6 +1003,7 @@ export default function App() {
           {!sel ? (
             <Welcome
               library={library}
+              cached={pwa.cached}
               readOnly={readOnly}
               demoOpen={isDemoProjectSource(project?.sourceFile)}
               recent={recent}
@@ -1100,6 +1112,7 @@ export default function App() {
 
         <NotesPanel
           onDraftChange={setNoteDraft}
+          onScratchDraftChange={setScratchDraft}
           unsaved={pageState.dirty}
           onFlush={pageState.saveMode === 'auto' ? pageState.flush : undefined}
           doc={doc}
@@ -1172,9 +1185,12 @@ export default function App() {
 
       {pwa.updateReady && (
         <div className="banner info floating pwa-update" role="status">
-          <span>{t('pwa.updateReady')}</span>
-          <button type="button" className="btn tiny" onClick={pwa.applyUpdate}>
+          <span>{t(updateBlocked ? 'pwa.saveFirst' : 'pwa.updateReady')}</span>
+          <button type="button" className="btn tiny" disabled={updateBlocked} onClick={pwa.applyUpdate}>
             {t('pwa.reload')}
+          </button>
+          <button type="button" className="banner-close" aria-label={t('online.dismiss')} onClick={pwa.dismiss}>
+            ×
           </button>
         </div>
       )}
@@ -1317,6 +1333,7 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
 
 function Welcome({
   library,
+  cached,
   readOnly,
   demoOpen,
   recent,
@@ -1330,6 +1347,7 @@ function Welcome({
   onDismissDemoError,
 }: {
   library: Library | null;
+  cached: boolean;
   readOnly: boolean;
   demoOpen: boolean;
   recent: RecentPage[];
@@ -1430,6 +1448,7 @@ function Welcome({
           </div>
         )}
         <p className="welcome-demo-hint muted">{t(readOnly ? 'online.readOnlyOpen' : 'online.demoHint')}</p>
+        {cached && <p role="status" className="pwa-ready">{t('pwa.cached')}</p>}
         {demoError && (
           <div className="banner error welcome-demo-error">
             <span>{t('online.demoFailed', { error: demoError })}</span>

@@ -30,6 +30,7 @@ type Props = {
   canJump: (sel: Selection) => boolean;
   onJump: (sel: Selection, panelId: string | null) => void;
   onDraftChange: (hasDraft: boolean) => void;
+  onScratchDraftChange: (hasDraft: boolean) => void;
   unsaved?: boolean;
   /** In autosave mode, finish a pending edit before searching the saved documents. */
   onFlush?: () => Promise<boolean>;
@@ -581,6 +582,7 @@ export function NotesPanel({
   canJump,
   onJump,
   onDraftChange,
+  onScratchDraftChange,
   unsaved = false,
   onFlush,
   onClose,
@@ -612,6 +614,8 @@ export function NotesPanel({
   // Scratchpad
   const [scratch, setScratch] = useState<ScratchItem[]>(loadScratch);
   const [scratchDraft, setScratchDraft] = useState('');
+  const hasScratchDraft = !!scratchDraft.trim();
+  useEffect(() => onScratchDraftChange(hasScratchDraft), [hasScratchDraft, onScratchDraftChange]);
   const [scratchOpen, setScratchOpen] = useState(false);
 
   // Copy context

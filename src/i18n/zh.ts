@@ -781,7 +781,9 @@ export const zh = {
   'outbox.retryTitle': '重新保存待写入的页面，包括当前修改。',
 
   /* ---- installed app (offline / update) ---- */
-  'pwa.offline': '离线中 — 已缓存的页面与批注仍可打开',
+  'pwa.offline': '离线',
+  'pwa.cached': '已可在本浏览器中离线阅读。',
+  'pwa.saveFirst': '新版本已就绪。请先完成当前操作并保存，再刷新。',
   'pwa.updateReady': '新版本已就绪。',
   'pwa.reload': '刷新',
 
