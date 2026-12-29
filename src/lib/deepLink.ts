@@ -19,15 +19,24 @@ export type DeepLink = {
 };
 
 export function parseDeepLink(hash: string): DeepLink | null {
-  const raw = decodeURIComponent(hash.replace(/^#\/?/, ''));
+  const raw = hash.replace(/^#\/?/, '');
   if (!raw) return null;
-  const [volume, chapter, pageNo, mode, sub, panelId] = raw.split('/');
-  if (!volume || !chapter) return null;
+  let parts: string[];
+  try {
+    // Encoded slashes can belong to a series, a volume or a panel id.
+    parts = raw.split('/').map(decodeURIComponent);
+  } catch {
+    return null;
+  }
+  const [volume, chapter, pageNo, mode, sub, panelId] = parts;
+  if (!volume || !chapter || (pageNo && !/^\d+$/.test(pageNo))) return null;
+  const page = Number(pageNo || 1);
+  if (!Number.isSafeInteger(page) || page < 1) return null;
   const view: AppView | null = mode === 'compare' || mode === 'panels' || mode === 'original' ? mode : null;
   return {
     volume,
     chapter,
-    pageIndex: Math.max(1, Number.parseInt(pageNo ?? '1', 10) || 1) - 1,
+    pageIndex: page - 1,
     view,
     panelId: view === 'compare' && sub === 'panel' && panelId ? panelId : null,
   };

@@ -1,70 +1,78 @@
-/**
- * Recently opened pages, persisted in localStorage.
- *
- * Entries are keyed by volume + chapter so paging through a chapter updates one
- * row instead of filling the list. Entries whose volume/chapter no longer exists
- * in the library are kept (so the user can see and remove them) and flagged by
- * the File menu.
- */
+import type { AppView } from './deepLink';
+import type { Selection } from '../hooks/usePage';
+import type { Lang, Library } from '../types';
 
+/** A reader preference, separate from the project document and its undo history. */
 const KEY = 'komayomi.recent-pages';
-/** The submenu scrolls, so the cap can be generous without stretching the File menu. */
 const LIMIT = 50;
 
-export type RecentPage = {
-  volume: string;
-  chapter: string;
-  pageIndex: number;
-  /** ISO timestamp of the last visit, so it can reuse the shared date formatter */
+export type RecentPage = Selection & {
+  workspace?: string;
   at: string;
+  view?: AppView;
+  panelId?: string;
+  detail?: boolean;
+  panelNumber?: number;
+  overlay?: boolean;
+  langs?: Lang[];
+  focusLang?: Lang;
 };
 
-const isEntry = (value: unknown): value is RecentPage => {
+function isEntry(value: unknown): value is RecentPage {
   if (!value || typeof value !== 'object') return false;
-  const v = value as Record<string, unknown>;
-  return (
-    typeof v.volume === 'string' &&
-    typeof v.chapter === 'string' &&
-    typeof v.pageIndex === 'number' &&
-    typeof v.at === 'string'
-  );
-};
+  const entry = value as Partial<RecentPage>;
+  return typeof entry.volume === 'string' && typeof entry.chapter === 'string'
+    && Number.isSafeInteger(entry.pageIndex) && typeof entry.at === 'string'
+    && Number.isFinite(Date.parse(entry.at));
+}
 
-export function readRecent(): RecentPage[] {
+function allRecent(): RecentPage[] {
   try {
-    const raw = localStorage.getItem(KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter(isEntry).slice(0, LIMIT) : [];
+    const rows: unknown = JSON.parse(localStorage.getItem(KEY) ?? '[]');
+    return Array.isArray(rows) ? rows.filter(isEntry).slice(0, LIMIT) : [];
   } catch {
     return [];
   }
 }
 
-function write(list: RecentPage[]) {
+export function readRecent(workspace: string): RecentPage[] {
+  return allRecent().filter((entry) => entry.workspace === workspace);
+}
+
+export function writeRecent(workspace: string, rows: RecentPage[]): void {
   try {
-    localStorage.setItem(KEY, JSON.stringify(list.slice(0, LIMIT)));
+    const others = allRecent().filter((entry) => entry.workspace !== workspace);
+    localStorage.setItem(KEY, JSON.stringify([...rows, ...others].slice(0, LIMIT)));
   } catch {
-    /* private mode / quota: recents are best-effort */
+    // In private mode the reader can still use the in-memory list.
   }
 }
 
-export function pushRecent(entry: Omit<RecentPage, 'at'>): RecentPage[] {
-  const next = [
-    { ...entry, at: new Date().toISOString() },
-    ...readRecent().filter((item) => item.volume !== entry.volume || item.chapter !== entry.chapter),
-  ].slice(0, LIMIT);
-  write(next);
+export function rememberPage(entry: Omit<RecentPage, 'at'> & { workspace: string }): RecentPage[] {
+  const rows = readRecent(entry.workspace).filter((row) => row.volume !== entry.volume || row.chapter !== entry.chapter);
+  const next = [{ ...entry, at: new Date().toISOString() }, ...rows].slice(0, LIMIT);
+  writeRecent(entry.workspace, next);
   return next;
 }
 
-export function removeRecent(volume: string, chapter: string): RecentPage[] {
-  const next = readRecent().filter((item) => item.volume !== volume || item.chapter !== chapter);
-  write(next);
-  return next;
-}
-
-export function clearRecent(): RecentPage[] {
-  write([]);
-  return [];
+/** Resolve the stable page id to its one-based position in the current reading order. */
+export function resolveRecent(library: Library | null, entry: RecentPage) {
+  if (!library) return null;
+  const volume = library.volumes.find((v) => v.id === entry.volume);
+  const chapter = volume?.chapters.find((c) => c.chapter === entry.chapter);
+  if (!volume || !chapter) return null;
+  const index = chapter.pages.findIndex((page) => page.index === entry.pageIndex);
+  if (index < 0) return null;
+  const page = chapter.pages[index];
+  const langs = Array.isArray(entry.langs) ? entry.langs.filter((l) => library.languages.includes(l)) : [];
+  const order = langs.length ? langs : library.langOrder ?? library.languages;
+  const focusLang = entry.focusLang && order.includes(entry.focusLang) ? entry.focusLang : undefined;
+  const thumbnail = (focusLang && page.files[focusLang]) || order.map((lang) => page.files[lang]).find(Boolean)
+    || Object.values(page.files).find(Boolean);
+  const view: AppView = entry.view === 'original' || entry.view === 'panels' ? entry.view : 'compare';
+  const panelId = view === 'compare' && typeof entry.panelId === 'string' && page.panelCount ? entry.panelId : null;
+  return {
+    volume, chapter, position: index + 1, total: chapter.pages.length, thumbnail, view, panelId,
+    languages: order, focusLang,
+  };
 }

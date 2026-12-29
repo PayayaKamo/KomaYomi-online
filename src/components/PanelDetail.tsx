@@ -5,6 +5,7 @@ import { DEFAULT_NOTE_TYPE, langShort } from '../types';
 import { langLabel, useI18n } from '../i18n';
 import { renderMarkdown } from '../../shared/markdown';
 import { noteTypeColor } from '../../shared/noteTypes';
+import { annotationMatchesLang } from '../../shared/annotations';
 import { ANNOTATION_TOOLS } from './AnnotationLayer';
 import { AnnotationOverlay } from './AnnotationOverlay';
 import { NoteAnchorLayer } from './NoteAnchorLayer';
@@ -88,7 +89,12 @@ export function PanelDetail({
   const panesRef = useRef<HTMLDivElement>(null);
 
   const notes = doc.notes.filter((n) => n.scope === 'panel' && n.panelId === panel.id);
-  const panelAnnotations = annotations.filter((a) => a.scope === 'panel' && a.panelId === panel.id);
+  const panelAnnotations = annotationsVisible
+    ? annotations.filter(
+        (a) => a.scope === 'panel' && a.panelId === panel.id &&
+          langs.some((lang) => page.files[lang] && !isMasked(panel.id, lang) && annotationMatchesLang(a, lang)),
+      )
+    : [];
 
   // Focus moves into the view and returns to whatever had it before, so the reading
   // shortcuts below cannot act while focus is still on a toolbar underneath.
@@ -102,7 +108,7 @@ export function PanelDetail({
   useEffect(() => {
     setZoom(1);
     scrollRef.current?.scrollTo({ top: 0 });
-  }, [panel.id]);
+  }, [doc.volume, doc.chapter, doc.pageIndex, panel.id]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -362,6 +368,7 @@ export function PanelDetail({
               {panelAnnotations.map((a) => (
                 <li className="pd-ann" key={a.id}>
                   <span className="pd-ann-swatch" style={{ background: a.color || '#e0453a' }} />
+                  {a.lang && !a.allLangs && <span className="chip">{langShort(a.lang)}</span>}
                   <span className="pd-ann-kind">{t(ANNOTATION_TOOLS[a.kind].labelKey)}</span>
                   {a.text ? <span className="pd-ann-text">{a.text}</span> : null}
                   <span className="note-time">{formatDate(a.createdAt)}</span>

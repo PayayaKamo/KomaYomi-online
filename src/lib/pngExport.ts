@@ -1,4 +1,5 @@
-import type { Annotation, Lang, PageEntry, Panel, PanelRect } from '../types';
+import type { Annotation, Lang, PageDoc, PageEntry, Panel, PanelRect } from '../types';
+import { annotationAnchorPoint, annotationLeader, annotationsForLang, annotationScope } from '../../shared/annotations';
 import { langLabel, t } from '../i18n';
 
 export type PngMode = 'page' | 'panel' | 'collage';
@@ -11,6 +12,8 @@ export type PngExportOptions = {
   langs: Lang[];
   /** Panel rect; when set, only that panel is cropped. */
   rect?: PanelRect | null;
+  /** Per-language crop with both page and panel alignment applied. */
+  crops?: Partial<Record<Lang, PanelRect>>;
   mode: PngMode;
   /** Filename prefix, e.g. `vol14-172-P1`. */
   filenameBase: string;
@@ -44,6 +47,27 @@ function loadImage(src: string, lang: Lang): Promise<HTMLImageElement> {
 
 function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
+}
+
+/** The preview and both exporters must crop the same region for each translation. */
+export function panelCrop(
+  panel: Panel,
+  lang: Lang,
+  doc?: PageDoc | null,
+  fallback?: PageDoc['offsets'],
+): PanelRect {
+  const page = doc?.offsets?.[lang] ?? fallback?.[lang];
+  const extra = doc?.panelOffsets?.[panel.id]?.[lang];
+  const scale = (page?.scale || 1) * (extra?.scale || 1);
+  const { x, y, w, h } = panel.rect;
+  const width = clamp(w / scale, 0.001, 1);
+  const height = clamp(h / scale, 0.001, 1);
+  return {
+    x: clamp(x + ((page?.x ?? 0) + (extra?.x ?? 0)) * w + (w - width) / 2, 0, 1 - width),
+    y: clamp(y + ((page?.y ?? 0) + (extra?.y ?? 0)) * h + (h - height) / 2, 0, 1 - height),
+    w: width,
+    h: height,
+  };
 }
 
 /** Convert a normalized rect into source-pixel crop bounds, rounding and clamping to the image. */
@@ -121,15 +145,9 @@ function renderPanel(img: HTMLImageElement, rect: PanelRect, draw?: AnnDraw): HT
 
 type AnnDraw = { annotations: Annotation[]; panels: Panel[] };
 
-/** Panel rect that owns an annotation's normalized coordinates. */
-function scopeRect(a: Annotation, panels: Panel[]): PanelRect {
-  if (a.scope !== 'panel' || !a.panelId) return { x: 0, y: 0, w: 1, h: 1 };
-  return panels.find((p) => p.id === a.panelId)?.rect ?? { x: 0, y: 0, w: 1, h: 1 };
-}
-
 /** Convert normalized annotation points to source-image pixels. */
 function annotationPoints(a: Annotation, panels: Panel[], imageW: number, imageH: number) {
-  const scope = scopeRect(a, panels);
+  const scope = annotationScope(a, panels);
   return a.points.map((p) => ({
     x: (scope.x + p.x * scope.w) * imageW,
     y: (scope.y + p.y * scope.h) * imageH,
@@ -158,6 +176,18 @@ function drawMosaic(
   ctx.imageSmoothingEnabled = previous;
 }
 
+/** HTML keeps vector marks, but a mosaic must be baked into the embedded image itself. */
+export function mosaicDataUrl(img: HTMLImageElement, marks: Annotation[], panels: Panel[]): string | null {
+  const mosaics = marks.filter((mark) => mark.kind === 'mosaic' && mark.points.length >= 2);
+  if (!mosaics.length) return null;
+  const canvas = renderPage(img, { annotations: mosaics, panels });
+  try {
+    return canvas.toDataURL('image/png');
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
+
 /** Rasterize every mark in source-image pixel space; callers set the transform. */
 function drawAnnotations(
   ctx: CanvasRenderingContext2D,
@@ -179,6 +209,29 @@ function drawAnnotations(
     ctx.lineWidth = lineWidth;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
+    if (a.kind !== 'mosaic') ctx.globalAlpha = clamp(a.opacity ?? 1, 0, 1);
+
+    const leader = annotationLeader(a, annotationScope(a, draw.panels));
+    if (leader) {
+      ctx.beginPath();
+      ctx.moveTo(leader.from.x * imageW, leader.from.y * imageH);
+      ctx.lineTo(leader.to.x * imageW, leader.to.y * imageH);
+      ctx.stroke();
+    }
+    const anchor = annotationAnchorPoint(a);
+    if (anchor) {
+      ctx.beginPath();
+      ctx.arc(anchor.x * imageW, anchor.y * imageH, Math.max(3, lineWidth * 2.4), 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+      ctx.stroke();
+      if (a.anchor?.w && a.anchor.h) {
+        ctx.setLineDash([5, 4]);
+        ctx.strokeRect(a.anchor.x * imageW, a.anchor.y * imageH, a.anchor.w * imageW, a.anchor.h * imageH);
+        ctx.setLineDash([]);
+      }
+      ctx.fillStyle = color;
+    }
 
     switch (a.kind) {
       case 'arrow': {
@@ -221,7 +274,7 @@ function drawAnnotations(
         break;
       case 'highlight':
         if (pts.length < 2) break;
-        ctx.globalAlpha = 0.35;
+        ctx.globalAlpha = a.opacity ?? 0.35;
         ctx.lineWidth = Math.max(6, lineWidth * 4);
         ctx.beginPath();
         ctx.moveTo(first.x, first.y);
@@ -280,8 +333,9 @@ function drawAnnotations(
 async function renderCollage(
   page: PageEntry,
   langs: Lang[],
+  drawFor: (lang: Lang) => AnnDraw | undefined,
   rect?: PanelRect | null,
-  draw?: AnnDraw,
+  crops?: PngExportOptions['crops'],
 ): Promise<HTMLCanvasElement> {
   const jobs = langs.flatMap((lang) => {
     const src = page.files[lang];
@@ -292,7 +346,7 @@ async function renderCollage(
   const items = await Promise.all(
     jobs.map(async ({ lang, src }) => {
       const img = await loadImage(src, lang);
-      return { lang, img, crop: cropRect(img, rect) };
+      return { lang, img, crop: cropRect(img, crops?.[lang] ?? rect) };
     }),
   );
 
@@ -317,6 +371,7 @@ async function renderCollage(
   let x = PAD;
   items.forEach((it, i) => {
     const w = widths[i];
+    const draw = drawFor(it.lang);
     ctx.drawImage(it.img, it.crop.sx, it.crop.sy, it.crop.sw, it.crop.sh, x, PAD, w, targetH);
     if (draw?.annotations.length) {
       // Map full-page pixel coordinates into this language's slot, then clip so marks
@@ -347,23 +402,23 @@ export async function exportPng(opts: PngExportOptions): Promise<void> {
   const { page, lang, langs, rect, mode, filenameBase } = opts;
   // Callers pass annotations only when the user wants them baked in; an explicit
   // false still wins, so "original image" is one checkbox away.
-  const draw =
+  const drawFor = (language: Lang) =>
     opts.includeAnnotations !== false && opts.annotations?.length
-      ? { annotations: opts.annotations, panels: opts.panels ?? [] }
+      ? { annotations: annotationsForLang(opts.annotations, language), panels: opts.panels ?? [] }
       : undefined;
   let canvas: HTMLCanvasElement;
 
   if (mode === 'collage') {
-    canvas = await renderCollage(page, langs, rect, draw);
+    canvas = await renderCollage(page, langs, drawFor, rect, opts.crops);
   } else {
     const src = page.files[lang];
     if (!src) throw new Error(t('png.missingImage', { lang: langLabel(lang) }));
     const img = await loadImage(src, lang);
     if (mode === 'panel') {
       if (!rect) throw new Error(t('png.panelRectRequired'));
-      canvas = renderPanel(img, rect, draw);
+      canvas = renderPanel(img, opts.crops?.[lang] ?? rect, drawFor(lang));
     } else {
-      canvas = renderPage(img, draw);
+      canvas = renderPage(img, drawFor(lang));
     }
   }
 

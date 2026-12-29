@@ -17,6 +17,8 @@ pnpm dev        # http://localhost:5173/KomaYomi-online/
 
 Other scripts: `pnpm build` (type-check + static build into `dist/`), `pnpm preview` (serve the production build).
 
+Run `pnpm test` for the Playwright browser tests. They use installed Google Chrome by default and start an isolated Vite server on port 5193. To use Playwright's Chromium, run `pnpm exec playwright install chromium` and set `PLAYWRIGHT_CHANNEL=chromium` before running the tests. The tests use small local projects and do not download the demo.
+
 ## The KomaYomi ecosystem
 
 KomaYomi ships in four forms that share the same `.mnproj` project format, so a project opened in one form can be exported and opened in another:
@@ -30,25 +32,38 @@ KomaYomi ships in four forms that share the same `.mnproj` project format, so a 
 
 ## What it can do
 
-- **Open `.mnproj` projects** — both `packaged` projects (images inside the archive) and `reference` projects (paths only; attach the original image folder during import to see the pages).
-- **Browse** volumes, chapters and pages from the project inventory.
-- **Compare view** — several languages side by side, zoom and alignment helpers.
+- **Open `.mnproj` projects** — both `packaged` projects (images inside the archive) and `reference` projects (paths only). Attach the image folder during import or link it later.
+- **Resume reading** from the home page or **File → Recent**. The reader follows the saved page order and skips excluded pages and hidden chapters, including at volume boundaries.
+- **Compare view** — several languages side by side, zoom and alignment helpers. Pages without panels are shown in full. On touch screens, switch languages using the tabs shared with Original view.
 - **Original view** — the untouched page image per language, with wheel zoom, drag and linked panes.
-- **Panel detail** — step through panels and pages, with the crop, notes and annotations for one panel.
+- **Panel detail** — step through panels and pages, with the crop, notes and annotations for one panel. Panel steps skip pages without panels. Page steps and the `[` and `]` keys visit every visible page in the main reader.
 - **Panel workbench** — inspect, move, resize, add and delete panels by hand; edit coordinates; reorder and group panels.
-- **Notes** — page and panel notes, tags, Markdown, links, annotations.
-- **Read mode** — a read-only switch that hides and blocks every editing path.
-- **Export** — a single self-contained HTML file (optionally with print-on-open CSS) or PNG of the whole page / one panel / a three-language collage.
+- **Notes** — search page and panel notes by text, category, `#tag`, page or source. Group results by chapter, page, panel, date, tag or source and download vocabulary as UTF-8 CSV.
+- **Read mode** — browse, search and export reading material while project edits, replacement and image linking are disabled.
+- **Annotations** — draw on a single language or share marks across languages. Clearing a language also removes shared marks in that language, with confirmation.
+- **Export** — generate self-contained HTML with aligned panel crops, note images and source links, or export PNGs of a page, panel or collage. Each language shows its own marks and shared annotations.
 - **Save** the open project back to `.mnproj`, packaged (with images) or reference (structure and notes only).
 
 ## Details
 
 ### How data is stored
 
+- **Reading progress** lives in this browser's local storage for the current workspace. It remembers the last page per chapter, the view, selected panel, language preferences and overlay setting. Reimporting a file starts a new workspace. Reading progress stays out of the downloaded archive.
 - **Everything stays in the browser.** Project data lives in IndexedDB, images are object URLs, and exports are downloads. Every change is written back into the same `.mnproj` document model the desktop and mobile editions use.
 - **Your data lives in this browser.** Notes and panel edits are written to IndexedDB. Clearing site data, using a different browser or a private window means starting over.
 - **Download the project before switching devices.** The File menu (or the project dialog) can export a packaged `.mnproj` that you can open anywhere.
-- **Reference projects need their images attached.** A reference `.mnproj` only records where the images were; pick that folder in the import dialog to link the pages, otherwise pages appear with a missing-image placeholder.
+- **Saving a page and downloading a project are separate actions.** Autosave finishes before navigation. In confirm mode the app asks before saving pending edits. Use **File → Save as project** (`Ctrl+Shift+S`) to download the latest project. Opening another project replaces the browser workspace after a successful import. A failed write leaves the previous workspace intact.
+- **One workspace is shared across tabs.** If another tab imports a different project, an older tab will reject page writes to prevent mixing projects. Copy any unsaved edits before reloading that tab.
+
+### Export vocabulary
+
+Open **Notes → Overview / search**, filter the results and choose **Export vocabulary CSV**. Use the first line of a Vocabulary note for the term and subsequent lines for its definition. The preview shows up to 800 notes. The CSV includes every matching saved Vocabulary note, along with tags, the original page and panel numbers, and source details. In confirm mode, save pending changes before exporting. Notes on hidden pages remain searchable, with page jumps disabled.
+
+### Link missing images
+
+Open **File → Open project file** (`Ctrl+O`) and choose **Link missing images** in the current project summary. Select the original folder with its subfolders intact. Matching fills empty image slots and keeps existing images, notes and panels. You can repeat this for separate folders. Ambiguous matches stay unlinked.
+
+If images are missing, download a reference project to keep the image paths, notes and page settings. After all listed images are linked, you can include them in a packaged download. Older browser workspaces may lack the original image list. Download any edits before reopening the original file.
 
 ### What the online edition can't do
 
@@ -70,7 +85,7 @@ src/                 React UI (copied from KomaYomi, trimmed for the static edit
 shared/              Types, schema migrations, Markdown and panel-ordering helpers
 ```
 
-The UI is the same as the local app; only `src/api.ts` is replaced with a static implementation. Unsupported endpoints raise `OnlineUnsupportedError`, and the corresponding menu items are removed rather than failing at click time.
+The online UI shares the desktop project format and implements reading, editing and export inside the browser. The static API reports unsupported desktop operations with `OnlineUnsupportedError`.
 
 ### Deployment
 

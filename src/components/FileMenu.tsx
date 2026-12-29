@@ -1,18 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { Library } from '../types';
-import type { Selection } from '../hooks/usePage';
 import { formatDate, useI18n } from '../i18n';
-import { clearRecent, pushRecent, readRecent, removeRecent } from '../lib/recent';
+import { resolveRecent } from '../lib/recent';
 import type { RecentPage } from '../lib/recent';
 
 type Props = {
   library: Library | null;
-  selection: Selection | null;
-  dirty: boolean;
+  recent: RecentPage[];
+  onChangeRecent: (list: RecentPage[]) => void;
   hasDoc: boolean;
-  onOpenSelection: (selection: Selection) => void;
-  onOpenProject: () => void;
+  onOpenSelection: (selection: RecentPage) => void;
+  onOpenProject: (tab: 'open' | 'save') => void;
   onExport: () => void;
   onSave: () => void;
   /** Viewer mode: export stays available, saving the page or project does not. */
@@ -26,8 +25,8 @@ type Props = {
  */
 export function FileMenu({
   library,
-  selection,
-  dirty,
+  recent,
+  onChangeRecent,
   hasDoc,
   onOpenSelection,
   onOpenProject,
@@ -37,7 +36,6 @@ export function FileMenu({
 }: Props) {
   const { t, formatNumber: fmt } = useI18n();
   const [open, setOpen] = useState(false);
-  const [recent, setRecent] = useState<RecentPage[]>([]);
   // "Recent" is a flyout submenu so a long list cannot stretch the File menu.
   const [recentOpen, setRecentOpen] = useState(false);
   const [subPos, setSubPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
@@ -54,8 +52,7 @@ export function FileMenu({
   }, []);
 
   useEffect(() => {
-    if (open) setRecent(readRecent());
-    else setRecentMenu(false);
+    if (!open) setRecentMenu(false);
   }, [open, setRecentMenu]);
 
   useEffect(() => {
@@ -77,34 +74,34 @@ export function FileMenu({
   }, [open, setRecentMenu]);
 
   // File shortcuts work even while typing in an input, matching desktop apps.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       const key = e.key.toLowerCase();
       if (key === 'o') {
         e.preventDefault();
         setOpen(false);
-        onOpenProject();
+        if (readOnly) return;
+        onOpenProject('open');
       } else if (key === 's') {
         e.preventDefault();
         setOpen(false);
-        if (e.shiftKey) onOpenProject();
+        if (readOnly) return;
+        if (e.shiftKey) onOpenProject('save');
         else if (hasDoc) onSave();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasDoc, onOpenProject, onSave]);
+  }, [hasDoc, onOpenProject, onSave, readOnly]);
 
   const resolve = (entry: RecentPage) => {
-    const volume = library?.volumes.find((v) => v.id === entry.volume);
-    const chapter = volume?.chapters.find((c) => c.chapter === entry.chapter);
-    const pageCount = chapter?.pages.length ?? 0;
+    const match = resolveRecent(library, entry);
     return {
-      missing: !volume || !chapter || pageCount === 0,
-      title: volume?.title ?? entry.volume,
-      pageIndex: Math.min(Math.max(0, entry.pageIndex), Math.max(0, pageCount - 1)),
-      pageCount,
+      missing: !match,
+      title: match?.volume.title ?? entry.volume,
+      position: match?.position ?? entry.pageIndex + 1,
+      chapter: match?.chapter.title ?? entry.chapter,
     };
   };
 
@@ -112,12 +109,11 @@ export function FileMenu({
     const info = resolve(entry);
     if (info.missing) return;
     setOpen(false);
-    onOpenSelection({ volume: entry.volume, chapter: entry.chapter, pageIndex: info.pageIndex });
-    setRecent(pushRecent({ volume: entry.volume, chapter: entry.chapter, pageIndex: info.pageIndex }));
+    onOpenSelection(entry);
   };
 
   const dropRecent = (entry: RecentPage) => {
-    setRecent(removeRecent(entry.volume, entry.chapter));
+    onChangeRecent(recent.filter((item) => item !== entry));
   };
 
   /** Place the flyout next to its row, flipping left when the right edge is too close. */
@@ -204,9 +200,11 @@ export function FileMenu({
             type="button"
             role="menuitem"
             className="file-item"
+            disabled={readOnly}
+            title={readOnly ? t('online.readOnlyOpen') : undefined}
             onClick={() => {
               setOpen(false);
-              onOpenProject();
+              onOpenProject('open');
             }}
           >
             {t('file.openProject')}
@@ -272,14 +270,14 @@ export function FileMenu({
                               title={info.missing ? t('file.recentMissing') : t('file.recentOpen')}
                             >
                               <span className="file-recent-name">
-                                {info.title} / {entry.chapter || t('sidebar.singleChapter')}
+                                {info.title} / {info.chapter || t('sidebar.singleChapter')}
                                 {info.missing && <em className="file-badge">{t('file.recentMissing')}</em>}
                               </span>
                               <span className="file-recent-path" title={path}>
                                 {path}
                               </span>
                               <span className="file-recent-when">
-                                {t('format.page', { page: fmt(info.pageIndex + 1) })} · {formatDate(entry.at)}
+                                {t('format.page', { page: fmt(info.position) })} · {formatDate(entry.at)}
                               </span>
                             </button>
                             <button
@@ -302,7 +300,7 @@ export function FileMenu({
                     type="button"
                     className="file-clear block"
                     disabled={recent.length === 0}
-                    onClick={() => setRecent(clearRecent())}
+                    onClick={() => onChangeRecent([])}
                   >
                     {t('file.recentClear')}
                   </button>
@@ -334,7 +332,7 @@ export function FileMenu({
                 className="file-item"
                 onClick={() => {
                   setOpen(false);
-                  onOpenProject();
+                  onOpenProject('save');
                 }}
               >
                 {t('file.saveAsProject')}

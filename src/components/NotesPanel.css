@@ -1,0 +1,121 @@
+.notes-col .notes-head {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px;
+}
+
+.notes-col .notes-tabs button {
+  font-size: 11px;
+  padding: 4px 7px;
+}
+
+.notes-col .notes-close {
+  margin-left: 0;
+}
+
+.notes-search-row,
+.note-hit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.notes-search-row {
+  flex-wrap: wrap;
+}
+
+.notes-search-warning {
+  color: var(--warn, var(--text-2));
+  overflow-wrap: anywhere;
+}
+
+.notes-search-warning summary {
+  cursor: pointer;
+}
+
+.notes-search .search-input {
+  min-width: 0;
+  width: 100%;
+  font-size: 12px;
+  padding: 5px 7px;
+}
+
+.notes-search .search-input,
+.notes-search .search-filters > * {
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+
+.notes-search .search-filters {
+  display: grid;
+  grid-template-columns: 1fr 1fr 38%;
+}
+
+.notes-search .search-filters > * {
+  min-width: 0;
+}
+
+.notes-list .note-group-head b,
+.note-hit-row .note-type-chip {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-hit-row .note-hit-jump {
+  flex-shrink: 0;
+}
+
+.note-hit button.note-hit-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  text-align: left;
+  width: 100%;
+  background: transparent;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.note-hit button.note-hit-text:hover {
+  color: var(--accent);
+}
+
+.note-hit.open {
+  overflow-y: auto;
+  border-color: var(--accent);
+}
+
+.note-hit.open button.note-hit-text {
+  display: block;
+  white-space: pre-wrap;
+}
+
+.note-hit .note-hit-tags {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.note-hit .note-hit-tags > * {
+  flex-shrink: 0;
+}
+
+.note-hit.open .note-hit-tags {
+  flex-wrap: wrap;
+}
+
+@media (max-height: 540px) {
+  .notes-col .notes-search {
+    max-height: 50%;
+    overflow: auto;
+  }
+}

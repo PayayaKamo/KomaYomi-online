@@ -11,5 +11,9 @@ export default defineConfig({
   build: {
     // Source maps make the deployed bundle easier to debug from the browser.
     sourcemap: true,
+    // Keep React cacheable across releases that only change the reader.
+    rollupOptions: {
+      output: { manualChunks: { react: ['react', 'react-dom'] } },
+    },
   },
 });

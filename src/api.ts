@@ -22,7 +22,7 @@ import type {
 import { DEFAULT_EXPORT_CONFIG, PAGE_KINDS } from './types';
 import { CURRENT_SCHEMA_VERSION } from '../shared/format.ts';
 import { t } from './i18n';
-import { sortPanels } from './lib/geometry';
+import { collectNotes, exportVocabulary } from './lib/notes';
 import { isReadOnly } from './lib/appMode';
 import { kvGet, kvSet, allPageDocs, getPage, type ProjectMeta } from './static/db';
 import {
@@ -36,7 +36,7 @@ import {
   pageKey,
   readMeta,
   readPageDoc,
-  releaseImageUrls,
+  invalidateWorkspace,
   saveLangOrder,
   writePageDoc,
   type ImportOptions,
@@ -76,29 +76,7 @@ export type PageVersion = {
 
 export type PageVersionList = { entries: PageVersion[]; limit: number };
 
-export type NotesIndex = {
-  total: number;
-  notes: {
-    volume: string;
-    chapter: string;
-    pageIndex: number;
-    id: string;
-    scope: 'page' | 'panel';
-    panelId: string | null;
-    panelNo: number | null;
-    text: string;
-    excerpt: string;
-    tags: string[];
-    source?: { title?: string; url?: string; text?: string };
-    domain: string;
-    createdAt: string;
-    updatedAt: string;
-  }[];
-  chapters: { volume: string; chapter: string; count: number }[];
-  tags: { tag: string; count: number }[];
-  sources: { domain: string; count: number }[];
-  pages: number;
-};
+export type { NotesIndex } from '../shared/notes';
 
 /* ---- Project file .mnproj ---- */
 export type ProjectMode = 'reference' | 'packaged';
@@ -188,7 +166,7 @@ async function listOf<T>(key: string): Promise<T[]> {
 
 async function saveList<T>(key: string, items: T[]): Promise<void> {
   assertWritable();
-  await kvSet(key, items);
+  await kvSet(key, items, await readMeta());
 }
 
 const nowIso = () => new Date().toISOString();
@@ -210,18 +188,6 @@ async function ensureDoc(volume: string, chapter: string, index: number): Promis
   if (existing) return existing;
   const { vol } = await findPage(volume, chapter, index);
   return createDefaultDoc(volume, chapter, index, vol?.defaultDirection ?? 'rtl');
-}
-
-const sourceText = (source: { title?: string; url?: string; text?: string } | undefined): string =>
-  [source?.title, source?.url, source?.text].filter(Boolean).join(' ');
-
-function domainOf(url: string | undefined): string {
-  if (!url) return '';
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return '';
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -370,70 +336,8 @@ export const api = {
     return { tags: [...counts.entries()].map(([tag, count]) => ({ tag, count })).sort((a, b) => b.count - a.count) };
   },
 
-  notes: async (filter: {
-    q?: string;
-    tag?: string;
-    source?: string;
-    volume?: string;
-    chapter?: string;
-    pageIndex?: number;
-    limit?: number;
-  }): Promise<NotesIndex> => {
-    const docs = await allPageDocs<PageDoc>();
-    const query = filter.q?.trim().toLowerCase();
-    const rows: NotesIndex['notes'] = [];
-    const chapterCounts = new Map<string, number>();
-    const tagCounts = new Map<string, number>();
-    const sourceCounts = new Map<string, number>();
-    for (const doc of docs) {
-      if (filter.volume && doc.volume !== filter.volume) continue;
-      if (filter.chapter && doc.chapter !== filter.chapter) continue;
-      if (filter.pageIndex !== undefined && doc.pageIndex !== filter.pageIndex) continue;
-      const ordered = sortPanels(doc.panels ?? [], doc.readingDirection);
-      for (const note of doc.notes ?? []) {
-        if (filter.tag && !(note.tags ?? []).includes(filter.tag)) continue;
-        if (filter.source && domainOf(note.source?.url) !== filter.source) continue;
-        if (query) {
-          const haystack = `${note.text} ${sourceText(note.source)} ${(note.tags ?? []).join(' ')}`.toLowerCase();
-          if (!haystack.includes(query)) continue;
-        }
-        const panelIndex = note.panelId ? ordered.findIndex((panel) => panel.id === note.panelId) : -1;
-        const domain = domainOf(note.source?.url);
-        rows.push({
-          volume: doc.volume,
-          chapter: doc.chapter,
-          pageIndex: doc.pageIndex,
-          id: note.id,
-          scope: note.scope,
-          panelId: note.panelId,
-          panelNo: panelIndex >= 0 ? panelIndex + 1 : null,
-          text: note.text,
-          excerpt: note.text.replace(/\s+/g, ' ').slice(0, 120),
-          tags: note.tags ?? [],
-          source: note.source,
-          domain,
-          createdAt: note.createdAt,
-          updatedAt: note.updatedAt,
-        });
-        const chapterKey = `${doc.volume}/${doc.chapter}`;
-        chapterCounts.set(chapterKey, (chapterCounts.get(chapterKey) ?? 0) + 1);
-        for (const tag of note.tags ?? []) tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1);
-        if (domain) sourceCounts.set(domain, (sourceCounts.get(domain) ?? 0) + 1);
-      }
-    }
-    const limit = filter.limit ?? 200;
-    return {
-      total: rows.length,
-      notes: rows.slice(0, limit),
-      chapters: [...chapterCounts.entries()].map(([key, count]) => {
-        const [volume, chapter] = key.split('/');
-        return { volume, chapter, count };
-      }),
-      tags: [...tagCounts.entries()].map(([tag, count]) => ({ tag, count })).sort((a, b) => b.count - a.count),
-      sources: [...sourceCounts.entries()].map(([domain, count]) => ({ domain, count })),
-      pages: new Set(docs.map((doc) => pageKey(doc.volume, doc.chapter, doc.pageIndex))).size,
-    };
-  },
+  notes: collectNotes,
+  exportVocabulary,
 
   exportHtml: async (
     config: ExportConfig,
@@ -692,12 +596,13 @@ export type OnlineWorkspace = {
   chapters: number;
   pages: number;
   images: number;
+  missingImages: number;
   annotated: number;
 };
 
 export async function openProject(file: File, options: ImportOptions = {}): Promise<ImportResult> {
-  const result = await importProjectFile(file, options);
-  return result;
+  assertWritable();
+  return importProjectFile(file, options);
 }
 
 export async function currentWorkspace(): Promise<OnlineWorkspace | null> {
@@ -706,7 +611,7 @@ export async function currentWorkspace(): Promise<OnlineWorkspace | null> {
 }
 
 export async function reopenWorkspace(): Promise<void> {
-  releaseImageUrls();
+  invalidateWorkspace();
   await loadLibrary();
 }
 

@@ -1,11 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import type { Lang, PageDoc, PageEntry } from '../types';
 import { isRightToLeft, isVerticalReading, langShort } from '../types';
-import { useCompareLayout } from '../hooks/useCompareLayout';
+import { LanguageTabs, useLanguagePanes } from './LanguageTabs';
 import { langLabel, readingLabel, useI18n } from '../i18n';
 
 type Props = {
+  comparingWholePage: boolean;
+  preferredLang?: Lang;
+  onFocusLang: (lang: Lang) => void;
   doc: PageDoc;
   page: PageEntry;
   /** Language order chosen in the compare view; this view only reads it. */
@@ -71,9 +74,11 @@ function loadMaskPrefs(): MaskPrefs {
  * apply, so long pages can be inspected without leaving the view. Page turns use
  * the shell's reading-order navigation, which also keeps the arrow keys working.
  */
-export function OriginalTab({ doc, page, langs, allLangs, onStepPage, hasPrevPage, hasNextPage }: Props) {
+export function OriginalTab({
+  doc, page, langs, allLangs, onStepPage, hasPrevPage, hasNextPage, comparingWholePage, preferredLang, onFocusLang,
+}: Props) {
   const { t } = useI18n();
-  const layout = useCompareLayout();
+  const panes = useLanguagePanes(page, allLangs, langs, preferredLang);
   const [views, setViews] = useState<Record<string, PaneView>>({});
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [maskPrefs, setMaskPrefs] = useState<MaskPrefs>(loadMaskPrefs);
@@ -82,37 +87,12 @@ export function OriginalTab({ doc, page, langs, allLangs, onStepPage, hasPrevPag
   const dragRef = useRef<{ lang: Lang; sx: number; sy: number; rect: DOMRect; start: PaneView } | null>(null);
   const movedRef = useRef(false);
 
-  // Keep the masked columns in the page's language order; missing files still get a placeholder lane.
-  const availableLangs = useMemo(() => {
-    const pageLangs = [...new Set([...Object.keys(page.files), ...(page.missing ?? [])])];
-    const ordered = allLangs.filter((l) => pageLangs.includes(l));
-    return [...ordered, ...pageLangs.filter((l) => !ordered.includes(l))];
-  }, [page, allLangs]);
-
-  const activeLangs = useMemo(() => {
-    const kept = langs.filter((l) => availableLangs.includes(l));
-    if (kept.length) return kept;
-    return availableLangs.length ? availableLangs : langs;
-  }, [langs, availableLangs]);
+  const { layout, activeLangs, availableLangs, paneLangs } = panes;
 
   const linkedRef = useRef(linked);
   linkedRef.current = linked;
   const activeLangsRef = useRef(activeLangs);
   activeLangsRef.current = activeLangs;
-
-  // Touch layouts show one lane on phones and a rotating pair on tablets, like the compare view.
-  const [focusLang, setFocusLang] = useState<Lang>(activeLangs[0] ?? 'ja');
-  useEffect(() => {
-    if (!activeLangs.includes(focusLang)) setFocusLang(activeLangs[0] ?? 'ja');
-  }, [activeLangs, focusLang]);
-
-  const paneLangs = useMemo<Lang[]>(() => {
-    if (!activeLangs.length || layout.mode === 'desktop') return activeLangs;
-    const slots = layout.mode === 'phone' ? 1 : layout.columns;
-    if (activeLangs.length <= slots) return activeLangs;
-    const start = Math.max(0, activeLangs.indexOf(focusLang));
-    return [...activeLangs.slice(start), ...activeLangs.slice(0, start)].slice(0, slots);
-  }, [layout.mode, layout.columns, activeLangs, focusLang]);
 
   // Panning/zoom is per page: turning the page starts with the full page in view again.
   useEffect(() => {
@@ -342,7 +322,7 @@ export function OriginalTab({ doc, page, langs, allLangs, onStepPage, hasPrevPag
     <div className={`original-tab layout-${layout.mode}`}>
       <div className="stage-toolbar">
         <div className="tb-group">
-          <span className="muted tiny">{t('original.hint')}</span>
+          <span className="muted tiny">{t(comparingWholePage ? 'compare.emptyHint' : 'original.hint')}</span>
           <button
             type="button"
             className={`btn tiny ${linked ? 'on' : ''}`}
@@ -422,23 +402,7 @@ export function OriginalTab({ doc, page, langs, allLangs, onStepPage, hasPrevPag
         </div>
       </div>
 
-      {layout.tabs && activeLangs.length > layout.columns && (
-        <div className="compare-lang-tabs" role="tablist" aria-label={t('compare.language')}>
-          {activeLangs.map((l) => (
-            <button
-              key={l}
-              type="button"
-              role="tab"
-              aria-selected={paneLangs.includes(l)}
-              className={`lang-tab ${paneLangs.includes(l) ? 'on' : ''} ${l === focusLang ? 'focus' : ''}`}
-              title={langLabel(l)}
-              onClick={() => setFocusLang(l)}
-            >
-              {langShort(l)}
-            </button>
-          ))}
-        </div>
-      )}
+      <LanguageTabs {...panes} onFocusLang={onFocusLang} />
 
       {paneLangs.length ? (
         <div className="lang-grid original-viewport" style={{ '--cols': paneLangs.length } as CSSProperties}>

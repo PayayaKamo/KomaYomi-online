@@ -13,7 +13,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import type { Annotation, AnnotationKind, Lang, Panel, PanelRect } from '../types';
 import { clamp01, uid } from '../lib/geometry';
-import { annotationLeader, annotationMatchesLang } from '../../shared/annotations.ts';
+import { annotationAnchorPoint, annotationLeader, annotationScope, annotationsForLang } from '../../shared/annotations.ts';
 import { t } from '../i18n';
 import type { MessageKey } from '../i18n';
 
@@ -96,11 +96,25 @@ type Props = {
   viewport?: PanelRect;
   /** Language lane of this pane; new marks are stamped with it and other lanes are hidden. */
   lang?: Lang;
+  /** Explicitly share new marks across all languages. */
+  shareLangs?: boolean;
 };
 
-function panelRect(panels: Panel[], id: string | null): PanelRect {
-  if (!id) return PAGE_RECT;
-  return panels.find((p) => p.id === id)?.rect ?? PAGE_RECT;
+/** Alignment scales the entire SVG. Measure its layout box before that transform. */
+export function useAnnotationBox(visible: boolean) {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const [box, setBox] = useState<Box>({ w: 0, h: 0 });
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!visible || !el) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width: w, height: h } = entry.contentRect;
+      setBox({ w, h });
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [visible]);
+  return { svgRef, box };
 }
 
 function toScope(p: Point, rect: PanelRect): Point {
@@ -124,12 +138,14 @@ function arrowHead(a: Point, b: Point, size: number): string {
   return `${b.x},${b.y} ${p1.x},${p1.y} ${p2.x},${p2.y}`;
 }
 
-function renderShape(
+/** Both the editor and the read-only overlays use the same pixel coordinates and sizing. */
+export function renderShape(
   shape: Shape,
   rect: PanelRect,
   box: Box,
   extraClass = '',
   viewport: PanelRect = PAGE_RECT,
+  mosaicId?: string,
 ): ReactNode {
   const pts = toPixels(shape.points, rect, box, viewport);
   const color = shape.color ?? ANNOTATION_COLORS[0];
@@ -246,6 +262,7 @@ function renderShape(
       const y = Math.min(first.y, last.y);
       const w = Math.abs(last.x - first.x);
       const h = Math.abs(last.y - first.y);
+      if (mosaicId) return <rect x={x} y={y} width={w} height={h} fill={`url(#${mosaicId})`} />;
       return (
         <foreignObject className={`ann-shape ${extraClass}`} x={x} y={y} width={w} height={h}>
           <div className="ann-mosaic" />
@@ -255,6 +272,33 @@ function renderShape(
     default:
       return null;
   }
+}
+
+/** Locator coordinates are relative to the full page, even for panel annotations. */
+export function annotationGuides(annotation: Annotation, scope: PanelRect, box: Box, viewport: PanelRect) {
+  if (!annotation.points.length) return null;
+  const anchor = annotation.anchor;
+  const leader = annotationLeader(annotation, scope);
+  const center = annotationAnchorPoint(annotation) ?? leader?.to;
+  if (!center) return null;
+  const color = annotation.color ?? ANNOTATION_COLORS[0];
+  const [to, from] = toPixels([center, leader?.from ?? center], PAGE_RECT, box, viewport);
+  const [corner] = anchor ? toPixels([anchor], PAGE_RECT, box, viewport) : [];
+  return (
+    <g key={annotation.id} className="ann-guides" pointerEvents="none" stroke={color} fill="none" strokeWidth={1.5}>
+      {leader && <line x1={from.x} y1={from.y} x2={to.x} y2={to.y} strokeDasharray="4 3" />}
+      <circle cx={to.x} cy={to.y} r={3} fill="#fff" />
+      {anchor?.w && anchor.h ? (
+        <rect
+          x={corner.x}
+          y={corner.y}
+          width={(anchor.w * box.w) / viewport.w}
+          height={(anchor.h * box.h) / viewport.h}
+          strokeDasharray="5 4"
+        />
+      ) : null}
+    </g>
+  );
 }
 
 /** Dashed selection frame around one shape, padded a few screen pixels. */
@@ -302,9 +346,9 @@ export function AnnotationLayer({
   onChange,
   viewport = PAGE_RECT,
   lang,
+  shareLangs = false,
 }: Props) {
-  const svgRef = useRef<SVGSVGElement>(null);
-  const [box, setBox] = useState<Box>({ w: 0, h: 0 });
+  const { svgRef, box } = useAnnotationBox(visible);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [textEdit, setTextEdit] = useState<TextEdit | null>(null);
   const draftRef = useRef<Draft | null>(null);
@@ -313,20 +357,6 @@ export function AnnotationLayer({
 
   const activeRect = activePanel?.rect ?? PAGE_RECT;
   const activePanelId = activePanel?.id ?? null;
-
-  // Track the rendered size so pixel-space stroke widths follow zooming.
-  useEffect(() => {
-    const el = svgRef.current;
-    if (!el) return;
-    const measure = () => {
-      const rect = el.getBoundingClientRect();
-      setBox({ w: rect.width, h: rect.height });
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [visible]);
 
   const pagePoint = (e: { clientX: number; clientY: number }): Point => {
     const el = svgRef.current;
@@ -342,7 +372,6 @@ export function AnnotationLayer({
 
   const createAnnotation = (
     kind: AnnotationKind,
-    rect: PanelRect,
     panelId: string | null,
     points: Point[],
     text?: string,
@@ -358,7 +387,7 @@ export function AnnotationLayer({
       width: kind === 'text' || kind === 'badge' ? undefined : width,
       text,
       fontSize: kind === 'text' || kind === 'badge' ? DEFAULT_FONT : undefined,
-      lang,
+      ...(shareLangs ? { allLangs: true } : { lang }),
       createdAt: now,
       updatedAt: now,
     };
@@ -422,7 +451,7 @@ export function AnnotationLayer({
     } else if (Math.abs(last.x - first.x) < MIN_SIZE && Math.abs(last.y - first.y) < MIN_SIZE) {
       return;
     }
-    createAnnotation(current.kind, current.rect, current.panelId, current.points);
+    createAnnotation(current.kind, current.panelId, current.points);
   };
 
   const startMove = (e: ReactPointerEvent<SVGGElement>, annotation: Annotation) => {
@@ -432,7 +461,7 @@ export function AnnotationLayer({
     onSelect(annotation.id);
     moveRef.current = {
       id: annotation.id,
-      rect: annotation.scope === 'panel' ? panelRect(panels, annotation.panelId ?? null) : PAGE_RECT,
+      rect: annotationScope(annotation, panels),
       origin: annotation.points.map((p) => ({ ...p })),
       start: pagePoint(e),
     };
@@ -467,9 +496,11 @@ export function AnnotationLayer({
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
     return () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
     };
   }, [moving, onChange]);
 
@@ -479,13 +510,13 @@ export function AnnotationLayer({
     setTextEdit(null);
     const value = edit.value.trim();
     if (!value) return;
-    createAnnotation(edit.kind, edit.rect, edit.panelId, [edit.point], value);
+    createAnnotation(edit.kind, edit.panelId, [edit.point], value);
   };
 
   if (!visible) return null;
 
   const interactive = tool !== 'select';
-  const shown = lang ? annotations.filter((a) => annotationMatchesLang(a, lang)) : annotations;
+  const shown = annotationsForLang(annotations, lang);
 
   return (
     <div className="ann-layer">
@@ -501,11 +532,10 @@ export function AnnotationLayer({
           setDraft(null);
         }}
       >
+        {shown.map((a) => annotationGuides(a, annotationScope(a, panels), box, viewport))}
         {shown.map((annotation) => {
-          const rect = annotation.scope === 'panel' ? panelRect(panels, annotation.panelId ?? null) : PAGE_RECT;
+          const rect = annotationScope(annotation, panels);
           const selected = annotation.id === selectedId;
-          const leader = annotationLeader(annotation, rect);
-          const leaderPoints = leader ? toPixels([leader.from, leader.to], PAGE_RECT, box, viewport) : null;
           return (
             <g
               key={annotation.id}
@@ -527,26 +557,6 @@ export function AnnotationLayer({
                 />
               )}
               {renderShape(annotation, rect, box, '', viewport)}
-              {leaderPoints && (
-                <g pointerEvents="none">
-                  <line
-                    x1={leaderPoints[0].x}
-                    y1={leaderPoints[0].y}
-                    x2={leaderPoints[1].x}
-                    y2={leaderPoints[1].y}
-                    stroke={annotation.color ?? color}
-                    strokeWidth={1.5}
-                    strokeDasharray="4 3"
-                    opacity={0.9}
-                  />
-                  <circle
-                    cx={leaderPoints[1].x}
-                    cy={leaderPoints[1].y}
-                    r={3}
-                    fill={annotation.color ?? color}
-                  />
-                </g>
-              )}
               {selected && selectionFrame(annotation, rect, box, annotation.color ?? color, viewport)}
             </g>
           );

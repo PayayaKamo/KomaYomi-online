@@ -4,16 +4,14 @@ import { langShort, SINGLE_CHAPTER } from '../types';
 import type { Selection } from '../hooks/usePage';
 import { thumbUrl } from '../api';
 import { useI18n } from '../i18n';
-import { ProjectDialog } from './ProjectDialog';
 
 type Props = {
   library: Library | null;
   rootPath: string;
   selection: Selection | null;
   onOpen: (sel: Selection) => void;
-  onReload: (library?: Library) => void;
-  /** Whether the current page has unsaved edits; warned before project export/import. */
-  dirty: boolean;
+  onOpenProject: () => void;
+  readOnly: boolean;
 };
 
 function pickFile(page: PageEntry, volume?: VolumeEntry): { url: string; lang: Lang } | null {
@@ -102,10 +100,9 @@ function ProjectIcon() {
   );
 }
 
-export function Sidebar({ library, rootPath, selection, onOpen, onReload, dirty }: Props) {
+export function Sidebar({ library, rootPath, selection, onOpen, onOpenProject, readOnly }: Props) {
   const { t, formatNumber } = useI18n();
   const [open, setOpen] = useState<Record<string, boolean>>(() => ({}));
-  const [projectOpen, setProjectOpen] = useState(false);
   const [pageLayout, setPageLayout] = useState<PageListLayout>(readPageListLayout);
   const sidebarScroll = useRef<HTMLDivElement>(null);
 
@@ -148,22 +145,12 @@ export function Sidebar({ library, rootPath, selection, onOpen, onReload, dirty 
       <aside className="sidebar">
         <div className="sidebar-empty">
           <p>{t('online.noProject')}</p>
-          <p className="muted tiny">{t('online.openHint')}</p>
-          <button type="button" className="btn primary block" onClick={() => setProjectOpen(true)}>
+          <p className="muted tiny">{t(readOnly ? 'online.readOnlyOpen' : 'online.openHint')}</p>
+          <button type="button" className="btn primary block" disabled={readOnly} onClick={onOpenProject}>
             {t('online.openProjectButton')}
           </button>
           <p className="muted tiny">{t('online.dataNote')}</p>
         </div>
-        {projectOpen && (
-          <ProjectDialog
-            dirty={dirty}
-            onClose={() => setProjectOpen(false)}
-            onImported={(lib) => {
-              onReload(lib);
-              setProjectOpen(false);
-            }}
-          />
-        )}
       </aside>
     );
   }
@@ -374,7 +361,7 @@ export function Sidebar({ library, rootPath, selection, onOpen, onReload, dirty 
           <button
             type="button"
             className="btn tiny foot-btn"
-            onClick={() => setProjectOpen(true)}
+            onClick={onOpenProject}
             title={t('sidebar.projectFileTitle')}
             aria-label={t('sidebar.projectFileTitle')}
           >
@@ -387,16 +374,6 @@ export function Sidebar({ library, rootPath, selection, onOpen, onReload, dirty 
         </span>
       </div>
 
-      {projectOpen && (
-        <ProjectDialog
-          dirty={dirty}
-          onClose={() => setProjectOpen(false)}
-          onImported={(lib) => {
-            onReload(lib);
-            setProjectOpen(false);
-          }}
-        />
-      )}
     </aside>
   );
 }

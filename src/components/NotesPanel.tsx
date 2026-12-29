@@ -8,11 +8,14 @@ import { noteTypeColor, noteTypeIds } from '../../shared/noteTypes';
 import { renderMarkdown } from '../../shared/markdown';
 import { api } from '../api';
 import type { NotesIndex } from '../api';
+import { downloadBlob } from '../static/projectStore';
+import type { NoteHit } from '../../shared/notes';
 import type { Selection } from '../hooks/usePage';
 import { useI18n } from '../i18n';
 import type { MessageKey } from '../i18n';
 import { noteTypeLabel } from '../lib/noteTypeLabel';
 import { NoteTypeChip } from './NoteTypeChip';
+import './NotesPanel.css';
 
 type Props = {
   doc: PageDoc | null;
@@ -24,7 +27,11 @@ type Props = {
   /** Live language order from the compare bar, so `lang:*` note colours match. */
   languages?: Lang[];
   /** Jump to a panel on some page (used by overview/search hits). */
+  canJump: (sel: Selection) => boolean;
   onJump: (sel: Selection, panelId: string | null) => void;
+  unsaved?: boolean;
+  /** In autosave mode, finish a pending edit before searching the saved documents. */
+  onFlush?: () => Promise<boolean>;
   onClose?: () => void;
   /** Viewer mode: notes stay readable, but nothing may be added, edited or deleted. */
   readOnly?: boolean;
@@ -550,14 +557,17 @@ function loadTemplate(fallback: string): string {
 
 /* ---------------- Notes panel ---------------- */
 
-const ROW_H = 96;
-
-type FlatHeader =
-  | { kind: 'header'; key: string; count: number; group: 'chapter'; volume: string; chapter: string }
-  | { kind: 'header'; key: string; count: number; group: 'tag'; tag: string | null }
-  | { kind: 'header'; key: string; count: number; group: 'source'; domain: string };
-
-type FlatRow = FlatHeader | { kind: 'note'; note: NotesIndex['notes'][number] };
+const ROW_H = 94;
+const HEADER_H = 34;
+const OPEN_H = 200;
+type GroupBy = 'chapter' | 'tag' | 'source' | 'page' | 'panel' | 'date';
+type FlatRow = {
+  key: string;
+  top: number;
+  height: number;
+  note: NoteHit;
+  count?: number;
+};
 
 export function NotesPanel({
   doc,
@@ -567,11 +577,14 @@ export function NotesPanel({
   tagStats,
   library,
   languages: languageOrder,
+  canJump,
   onJump,
+  unsaved = false,
+  onFlush,
   onClose,
   readOnly = false,
 }: Props) {
-  const { t, formatDate, formatNumber } = useI18n();
+  const { t, locale, formatDate, formatNumber } = useI18n();
   const [tab, setTab] = useState<'page' | 'all'>('page');
   const [scope, setScope] = useState<'page' | 'panel'>('page');
   const [text, setText] = useState('');
@@ -591,8 +604,6 @@ export function NotesPanel({
   const [srcUrl, setSrcUrl] = useState('');
   const [srcTitle, setSrcTitle] = useState('');
   const [srcText, setSrcText] = useState('');
-  const [titleBusy, setTitleBusy] = useState(false);
-  const [titleMsg, setTitleMsg] = useState<string | null>(null);
 
   // Scratchpad
   const [scratch, setScratch] = useState<ScratchItem[]>(loadScratch);
@@ -609,16 +620,23 @@ export function NotesPanel({
   const [fVolume, setFVolume] = useState('');
   const [fChapter, setFChapter] = useState('');
   const [fPage, setFPage] = useState('');
-  const [groupBy, setGroupBy] = useState<'chapter' | 'tag' | 'source'>('chapter');
+  const [groupBy, setGroupBy] = useState<GroupBy>('chapter');
+  const [vocabularyOnly, setVocabularyOnly] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const [exportError, setExportError] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [expandedHit, setExpandedHit] = useState<string | null>(null);
   const [result, setResult] = useState<NotesIndex | null>(null);
   const [loading, setLoading] = useState(false);
   const [scrollTop, setScrollTop] = useState(0);
+  const [listHeight, setListHeight] = useState(600);
   const listRef = useRef<HTMLDivElement>(null);
 
   // Reset the composer when the target panel/page changes. Keying on primitives
   // avoids re-running this whenever an unrelated field of the page doc mutates.
   const currentPanelId = panel?.id ?? null;
-  const currentPageKey = `${doc?.chapter ?? ''}|${doc?.pageIndex ?? -1}`;
+  const currentPageKey = JSON.stringify([doc?.volume, doc?.chapter, doc?.pageIndex]);
   useEffect(() => {
     setScope(panel ? 'panel' : 'page');
     setEditingId(null);
@@ -649,7 +667,7 @@ export function NotesPanel({
     }
   }, [template]);
 
-  // Auto-detect the first URL while pasting/typing body text (fetching the title stays an optional button).
+  // Detect a pasted link locally. The title and free-form source remain editable.
   useEffect(() => {
     if (srcUrl) return;
     const match = text.match(/https?:\/\/[^\s)>\]]+/);
@@ -659,37 +677,79 @@ export function NotesPanel({
     }
   }, [text, srcUrl]);
 
-  // Search (300ms debounce) and refresh the overview when the current document changes.
+  // The UI numbers pages from one. Both preview and CSV use the same zero-based filter.
+  const searchFilter = useMemo(
+    () => ({
+      q: query.trim(),
+      tag: filterTag ?? '',
+      source: filterSource ?? '',
+      volume: fVolume,
+      chapter: fChapter,
+      pageIndex: fPage ? Number(fPage) - 1 : undefined,
+      vocabularyOnly,
+    }),
+    [query, filterTag, filterSource, fVolume, fChapter, fPage, vocabularyOnly],
+  );
+
   useEffect(() => {
-    if (tab !== 'all') return;
+    if (tab !== 'all' || !doc) {
+      setResult(null);
+      return;
+    }
     let alive = true;
     setLoading(true);
-    const timer = window.setTimeout(() => {
-      api
-        .notes({
-          q: query.trim(),
-          tag: filterTag ?? '',
-          source: filterSource ?? '',
-          volume: fVolume,
-          chapter: fChapter,
-          pageIndex: fPage ? Number(fPage) : undefined,
-          limit: 800,
-        })
-        .then((res) => {
-          if (alive) setResult(res);
-        })
-        .catch(() => {
-          if (alive) setResult(null);
-        })
-        .finally(() => {
-          if (alive) setLoading(false);
-        });
+    setSearchError('');
+    setExportError('');
+    const timer = window.setTimeout(async () => {
+      try {
+        if (unsaved) await onFlush?.();
+        if (!alive) return;
+        const index = await api.notes({ ...searchFilter, limit: 800 });
+        if (alive) setResult(index);
+      } catch (err) {
+        if (!alive) return;
+        setResult(null);
+        setSearchError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (alive) setLoading(false);
+      }
     }, 300);
     return () => {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [tab, query, filterTag, filterSource, fVolume, fChapter, fPage, doc?.updatedAt]);
+  }, [tab, currentPageKey, doc?.notes, searchFilter, onFlush, unsaved, locale, retry]);
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const observer = new ResizeObserver(() => setListHeight(list.clientHeight));
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [tab, currentPageKey]);
+
+  useEffect(() => {
+    setExpandedHit(null);
+    setScrollTop(0);
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }, [tab, searchFilter, groupBy, currentPageKey]);
+
+  const exportVocabulary = async () => {
+    setExporting(true);
+    setExportError('');
+    try {
+      const { csv, count } = await api.exportVocabulary(searchFilter);
+      if (!count) {
+        setExportError(t('notes.noVocabulary'));
+        return;
+      }
+      downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'KomaYomi-vocabulary.csv');
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const allTags = useMemo(() => {
     const m = new Map<string, number>();
@@ -833,21 +893,6 @@ export function NotesPanel({
       composeRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       composeRef.current?.querySelector('textarea')?.focus();
     });
-  };
-
-  const grabTitle = async () => {
-    if (!srcUrl.trim()) return;
-    setTitleBusy(true);
-    setTitleMsg(null);
-    try {
-      const res = await api.fetchLinkTitle(srcUrl.trim());
-      if (res.title) setSrcTitle(res.title);
-      setTitleMsg(res.title ? t('notes.titleFetched') : (res.warning ?? t('notes.titleNotFound')));
-    } catch (err) {
-      setTitleMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTitleBusy(false);
-    }
   };
 
   const addScratch = () => {
@@ -1003,7 +1048,7 @@ export function NotesPanel({
   );
 
   /* ---- Scratchpad panel (usable with or without a page) ---- */
-  const scratchPanel = (
+  const scratchPanel = !readOnly && (
     <div className="scratch">
       <button
         type="button"
@@ -1060,46 +1105,71 @@ export function NotesPanel({
     </div>
   );
 
-  /* ---- Overview: grouped by chapter / tag / source, with virtual scrolling ---- */
-  // Keep localized labels out of the memo so a locale switch re-renders them,
-  // while grouping itself only depends on the search result.
-  const flat = useMemo<FlatRow[]>(() => {
-    if (!result) return [];
-    const headers = new Map<string, FlatHeader>();
-    const rows: FlatRow[] = [];
-    for (const note of result.notes) {
-      const key =
-        groupBy === 'chapter'
-          ? `${note.volume}/${note.chapter}`
-          : groupBy === 'tag'
-            ? (note.tags[0] ?? '')
-            : note.domain || '';
-      let header = headers.get(key);
-      if (!header) {
-        header =
-          groupBy === 'chapter'
-            ? { kind: 'header', key, count: 0, group: 'chapter', volume: note.volume, chapter: note.chapter }
-            : groupBy === 'tag'
-              ? { kind: 'header', key, count: 0, group: 'tag', tag: note.tags[0] ?? null }
-              : { kind: 'header', key, count: 0, group: 'source', domain: note.domain || '' };
-        headers.set(key, header);
-        rows.push(header);
-      }
-      header.count++;
-      rows.push({ kind: 'note', note });
-    }
-    return rows;
-  }, [result, groupBy]);
+  const locationLabel = (note: NoteHit) =>
+    note.panelNo
+      ? t('notes.jumpWithPanel', { page: formatNumber(note.pageIndex + 1), panel: formatNumber(note.panelNo) })
+      : t('notes.jumpWholePage', { page: formatNumber(note.pageIndex + 1) });
 
-  const headerLabel = (row: FlatHeader): string => {
-    if (row.group === 'chapter') return `${row.volume} · ${t('format.chapter', { chapter: row.chapter })}`;
-    if (row.group === 'tag') return row.tag ? `# ${row.tag}` : t('notes.untagged');
-    return row.domain || t('notes.noSource');
+  // A tag or source can recur on distant pages. Collect each group before laying out
+  // its rows so that later hits stay under the correct heading.
+  const { rows, totalHeight } = useMemo(() => {
+    const groups = new Map<string, NoteHit[]>();
+    const hits = result?.notes ?? [];
+    const sorted = groupBy === 'date'
+      ? [...hits].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      : hits;
+    const groupKey = (note: NoteHit) => {
+      const { volume, chapter, pageIndex, panelNo } = note;
+      switch (groupBy) {
+        case 'tag': return filterTag ?? note.tags[0] ?? '';
+        case 'source': return note.domain;
+        case 'date': return new Date(note.updatedAt).toDateString();
+        case 'page': return JSON.stringify([volume, chapter, pageIndex]);
+        case 'panel': return JSON.stringify([volume, chapter, pageIndex, panelNo]);
+        case 'chapter': return JSON.stringify([volume, chapter]);
+      }
+    };
+    for (const note of sorted) {
+      const key = groupKey(note);
+      const group = groups.get(key);
+      if (group) group.push(note);
+      else groups.set(key, [note]);
+    }
+    const rows: FlatRow[] = [];
+    let top = 0;
+    for (const [group, hits] of groups) {
+      rows.push({ key: 'h-' + group, note: hits[0], top, height: HEADER_H, count: hits.length });
+      top += HEADER_H;
+      for (const note of hits) {
+        const key = JSON.stringify([note.volume, note.chapter, note.pageIndex, note.id]);
+        const height = expandedHit === key ? OPEN_H : ROW_H;
+        rows.push({ key, note, top, height });
+        top += height;
+      }
+    }
+    return { rows, totalHeight: top };
+  }, [result, groupBy, filterTag, expandedHit]);
+
+  const headerLabel = (note: NoteHit): string => {
+    if (groupBy === 'tag') {
+      const tag = filterTag ?? note.tags[0];
+      return tag ? `# ${tag}` : t('notes.untagged');
+    }
+    if (groupBy === 'source') return note.domain || t('notes.noSource');
+    if (groupBy === 'date') {
+      const date = new Date(note.updatedAt);
+      return Number.isNaN(date.getTime()) ? '—' : date.toLocaleDateString(locale);
+    }
+    const chapter = `${note.volume} · ${t('format.chapter', { chapter: note.chapter })}`;
+    if (groupBy === 'panel') return `${chapter} · ${locationLabel(note)}`;
+    if (groupBy === 'page') return `${chapter} · ${t('format.page', { page: formatNumber(note.pageIndex + 1) })}`;
+    return chapter;
   };
 
-  const totalHeight = flat.length * ROW_H;
-  const windowStart = Math.max(0, Math.floor(scrollTop / ROW_H) - 4);
-  const windowEnd = Math.min(flat.length, Math.ceil((scrollTop + (listRef.current?.clientHeight ?? 600)) / ROW_H) + 6);
+  const viewBottom = scrollTop + listHeight;
+  const visibleRows = rows.filter(({ top, height }) => top + height >= scrollTop - 300 && top <= viewBottom + 300);
+  const hasFilters = Boolean(query.trim() || filterTag || filterSource || fVolume || fChapter || fPage || vocabularyOnly);
+  const tagChoices = result?.tags.length ? result.tags : allTags;
 
   const chaptersForVolume = useMemo(() => {
     const vol = library?.volumes.find((v) => v.id === fVolume);
@@ -1162,12 +1232,14 @@ export function NotesPanel({
             <input
               className="search-input"
               value={query}
+              aria-label={t('notes.searchPlaceholder')}
               placeholder={t('notes.searchPlaceholder')}
               onChange={(e) => setQuery(e.target.value)}
             />
             <div className="search-filters">
               <select
                 value={fVolume}
+                aria-label={t('notes.allVolumes')}
                 onChange={(e) => {
                   setFVolume(e.target.value);
                   setFChapter('');
@@ -1180,7 +1252,12 @@ export function NotesPanel({
                   </option>
                 ))}
               </select>
-              <select value={fChapter} onChange={(e) => setFChapter(e.target.value)} disabled={!fVolume}>
+              <select
+                value={fChapter}
+                aria-label={t('notes.allChapters')}
+                onChange={(e) => setFChapter(e.target.value)}
+                disabled={!fVolume}
+              >
                 <option value="">{t('notes.allChapters')}</option>
                 {chaptersForVolume.map((c) => (
                   <option key={c} value={c}>
@@ -1193,21 +1270,34 @@ export function NotesPanel({
                 type="number"
                 min={1}
                 value={fPage}
+                aria-label={t('notes.pageNumberPlaceholder')}
                 placeholder={t('notes.pageNumberPlaceholder')}
                 onChange={(e) => setFPage(e.target.value)}
               />
-              <select value={filterTag ?? ''} onChange={(e) => setFilterTag(e.target.value || null)}>
+              <select
+                value={filterTag ?? ''}
+                aria-label={t('notes.allTags')}
+                onChange={(e) => setFilterTag(e.target.value || null)}
+              >
                 <option value="">{t('notes.allTags')}</option>
-                {(result?.tags.length ? result.tags.map((tag) => tag.tag) : allTags.map((tag) => tag.tag)).map(
-                  (tag) => (
-                    <option key={tag} value={tag}>
-                      {tag}
-                    </option>
-                  ),
+                {filterTag && !tagChoices.some((item) => item.tag === filterTag) && (
+                  <option value={filterTag}>{filterTag}</option>
                 )}
+                {tagChoices.map(({ tag }) => (
+                  <option key={tag} value={tag}>
+                    {tag}
+                  </option>
+                ))}
               </select>
-              <select value={filterSource ?? ''} onChange={(e) => setFilterSource(e.target.value || null)}>
+              <select
+                value={filterSource ?? ''}
+                aria-label={t('notes.allSources')}
+                onChange={(e) => setFilterSource(e.target.value || null)}
+              >
                 <option value="">{t('notes.allSources')}</option>
+                {filterSource && !result?.sources.some((item) => item.domain === filterSource) && (
+                  <option value={filterSource}>{filterSource}</option>
+                )}
                 {(result?.sources ?? []).map((s) => (
                   <option key={s.domain} value={s.domain}>
                     {s.domain} ({formatNumber(s.count)})
@@ -1216,16 +1306,40 @@ export function NotesPanel({
               </select>
               <select
                 value={groupBy}
-                onChange={(e) =>
-                  setGroupBy(e.target.value === 'tag' ? 'tag' : e.target.value === 'source' ? 'source' : 'chapter')
-                }
+                aria-label={t('notes.groupBy')}
+                onChange={(e) => setGroupBy(e.target.value as GroupBy)}
               >
                 <option value="chapter">{t('notes.groupByChapter')}</option>
+                <option value="page">{t('notes.groupByPage')}</option>
+                <option value="panel">{t('notes.groupByPanel')}</option>
+                <option value="date">{t('notes.groupByDate')}</option>
                 <option value="tag">{t('notes.groupByTag')}</option>
                 <option value="source">{t('notes.groupBySource')}</option>
               </select>
             </div>
-            <div className="muted tiny">
+            <div className="notes-search-row">
+              <button
+                type="button"
+                className={`note-type-chip${vocabularyOnly ? ' on' : ''}`}
+                style={{ '--type-color': noteTypeColor('vocab') } as CSSProperties}
+                aria-pressed={vocabularyOnly}
+                onClick={() => setVocabularyOnly((prev) => !prev)}
+              >
+                <i aria-hidden="true" />
+                {t('notes.vocabularyOnly')}
+                {result && !loading && <em>{formatNumber(result.vocabularyCount)}</em>}
+              </button>
+              <button
+                type="button"
+                className="btn tiny"
+                disabled={loading || exporting || !result?.vocabularyCount}
+                title={t(result?.vocabularyCount ? 'notes.exportVocabularyHint' : 'notes.noVocabulary')}
+                onClick={() => void exportVocabulary()}
+              >
+                {t(exporting ? 'notes.exporting' : 'notes.exportVocabulary')}
+              </button>
+            </div>
+            <div className="notes-search-row muted tiny" role="status">
               {loading
                 ? t('notes.searching')
                 : result
@@ -1233,12 +1347,17 @@ export function NotesPanel({
                       count: formatNumber(result.total),
                       pages: formatNumber(result.pages),
                     })
-                  : t('notes.searchIdle')}
-              {(filterTag || filterSource) && (
+                  : null}
+              {hasFilters && (
                 <button
                   type="button"
                   className="btn tiny"
                   onClick={() => {
+                    setQuery('');
+                    setFVolume('');
+                    setFChapter('');
+                    setFPage('');
+                    setVocabularyOnly(false);
                     setFilterTag(null);
                     setFilterSource(null);
                   }}
@@ -1247,43 +1366,84 @@ export function NotesPanel({
                 </button>
               )}
             </div>
+            {unsaved && <div className="tiny notes-search-warning">{t('notes.savedOnly')}</div>}
+            {!loading && result && result.notes.length < result.total && (
+              <div className="tiny muted">{t('notes.truncated', { count: formatNumber(result.notes.length) })}</div>
+            )}
+            {!loading && result && result.warnings.length > 0 && (
+              <details className="tiny notes-search-warning">
+                <summary>{t('notes.skippedPages', { count: formatNumber(result.warnings.length) })}</summary>
+                {result.warnings.map((name) => <div key={name}>{name}</div>)}
+              </details>
+            )}
+            {(searchError || exportError) && (
+              <div className="banner error" role="alert">
+                {searchError || exportError}
+                {searchError && (
+                  <button type="button" className="btn tiny" onClick={() => setRetry((n) => n + 1)}>
+                    {t('notes.retry')}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="notes-list" ref={listRef} onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}>
+            {!loading && result && !rows.length && (
+              <div className="notes-empty">
+                {t(vocabularyOnly ? 'notes.noVocabulary' : hasFilters ? 'notes.searchEmpty' : 'notes.libraryEmpty')}
+              </div>
+            )}
             <div className="virtual-space" style={{ height: totalHeight }}>
-              {flat.slice(windowStart, windowEnd).map((row, i) => {
-                const index = windowStart + i;
-                if (row.kind === 'header') {
+              {visibleRows.map((row) => {
+                const n = row.note;
+                if (row.count !== undefined) {
                   return (
-                    <div className="note-group-head" key={`h-${row.key}-${index}`} style={{ top: index * ROW_H }}>
-                      {headerLabel(row)}
+                    <div className="note-group-head" key={row.key} style={{ top: row.top }}>
+                      <b title={headerLabel(n)}>{headerLabel(n)}</b>
                       <span>{formatNumber(row.count)}</span>
                     </div>
                   );
                 }
-                const n = row.note;
+                const expanded = row.key === expandedHit;
+                const target = { volume: n.volume, chapter: n.chapter, pageIndex: n.pageIndex };
+                const readable = canJump(target);
                 return (
                   <div
-                    className="note-hit"
-                    key={`${n.volume}/${n.chapter}/${n.pageIndex}/${n.id}`}
-                    style={{ top: index * ROW_H }}
+                    className={`note-hit${expanded ? ' open' : ''}`}
+                    key={row.key}
+                    style={{ top: row.top, height: row.height - 4 }}
                   >
-                    <button
-                      type="button"
-                      className="note-hit-jump"
-                      onClick={() =>
-                        onJump({ volume: n.volume, chapter: n.chapter, pageIndex: n.pageIndex }, n.panelId)
-                      }
-                      title={t('notes.jumpTitle')}
-                    >
-                      {n.panelNo
-                        ? t('notes.jumpWithPanel', {
-                            page: formatNumber(n.pageIndex + 1),
-                            panel: formatNumber(n.panelNo),
-                          })
-                        : t('notes.jumpWholePage', { page: formatNumber(n.pageIndex + 1) })}
-                    </button>
-                    <div className="note-hit-text">{n.excerpt}</div>
+                    <div className="note-hit-row">
+                      <button
+                        type="button"
+                        className="note-hit-jump"
+                        disabled={!readable}
+                        onClick={() => onJump(target, n.panelId)}
+                        title={readable
+                          ? `${t('notes.jumpTitle')} · ${n.volume} · ${t('format.chapter', { chapter: n.chapter })}`
+                          : t('online.pageUnavailable')}
+                      >
+                        {locationLabel(n)}
+                      </button>
+                      <NoteTypeChip
+                        id={n.type ?? DEFAULT_NOTE_TYPE}
+                        languages={languages}
+                        customTypes={customTypes}
+                        selected
+                      />
+                    </div>
+                    {n.text && (
+                      <button
+                        type="button"
+                        className="note-hit-text"
+                        aria-expanded={expanded}
+                        title={t(expanded ? 'notes.collapse' : 'notes.expand')}
+                        onClick={() => setExpandedHit(expanded ? null : row.key)}
+                      >
+                        {expanded ? n.text : n.excerpt || n.text}
+                      </button>
+                    )}
                     <div className="note-hit-tags">
                       {n.domain && <span className="src-badge">{n.domain}</span>}
                       {n.tags.map((tag) => (
@@ -1406,21 +1566,11 @@ export function NotesPanel({
               </button>
               {sourceOpen && (
                 <>
-                  <div className="row-inline">
-                    <input
-                      value={srcUrl}
-                      placeholder={t('notes.urlPlaceholder')}
-                      onChange={(e) => setSrcUrl(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="btn tiny"
-                      disabled={!srcUrl.trim() || titleBusy}
-                      onClick={() => void grabTitle()}
-                    >
-                      {titleBusy ? t('notes.grabbingTitle') : t('notes.grabTitle')}
-                    </button>
-                  </div>
+                  <input
+                    value={srcUrl}
+                    placeholder={t('notes.urlPlaceholder')}
+                    onChange={(e) => setSrcUrl(e.target.value)}
+                  />
                   <input
                     value={srcTitle}
                     placeholder={t('notes.titlePlaceholder')}
@@ -1431,7 +1581,6 @@ export function NotesPanel({
                     placeholder={t('notes.sourceTextPlaceholder')}
                     onChange={(e) => setSrcText(e.target.value)}
                   />
-                  {titleMsg && <span className="muted tiny">{titleMsg}</span>}
                 </>
               )}
             </div>

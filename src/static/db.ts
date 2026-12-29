@@ -6,6 +6,8 @@
  * rest of the UI keeps working unchanged.
  */
 
+import { t } from '../i18n';
+
 const DB_NAME = 'komayomi-online';
 const DB_VERSION = 1;
 
@@ -29,6 +31,8 @@ export type ImageRecord = {
 export type ImageIndexEntry = Omit<ImageRecord, 'blob'>;
 
 export type ProjectMeta = {
+  /** Generated for each import. Older workspaces use their import timestamp. */
+  workspaceId?: string;
   projectName: string;
   storageMode: 'reference' | 'packaged';
   importedAt: string;
@@ -66,8 +70,8 @@ function wrap<T>(req: IDBRequest<T>): Promise<T> {
 
 function done(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
+    // A request error bubbles before rollback and may not yet expose the transaction's cause.
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed.'));
     tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted.'));
   });
 }
@@ -77,11 +81,49 @@ export async function kvGet<T>(key: string): Promise<T | undefined> {
   return wrap(db.transaction(STORE_KV, 'readonly').objectStore(STORE_KV).get(key) as IDBRequest<T | undefined>);
 }
 
-export async function kvSet<T>(key: string, value: T): Promise<void> {
+export class WorkspaceChangedError extends Error {
+  constructor() {
+    super(t('online.workspaceChanged'));
+    this.name = 'WorkspaceChangedError';
+  }
+}
+
+export function assertSameWorkspace(expected: ProjectMeta | null, current: ProjectMeta | undefined): void {
+  if ((expected?.workspaceId ?? expected?.importedAt) !== (current?.workspaceId ?? current?.importedAt)) {
+    throw new WorkspaceChangedError();
+  }
+}
+
+/** Another tab can import a different project with exactly the same page keys.
+ * Check ownership inside the write transaction, so a replacement cannot slip in between. */
+async function writeWorkspace(
+  expected: ProjectMeta | null,
+  stores: string[],
+  write: (tx: IDBTransaction) => void,
+): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction(STORE_KV, 'readwrite');
-  tx.objectStore(STORE_KV).put(value, key);
-  await done(tx);
+  const tx = db.transaction([STORE_KV, ...stores], 'readwrite');
+  const current = tx.objectStore(STORE_KV).get('project') as IDBRequest<ProjectMeta | undefined>;
+  let cause: unknown;
+  current.onsuccess = () => {
+    try {
+      assertSameWorkspace(expected, current.result);
+      write(tx);
+    } catch (error) {
+      // Synchronous failures while queuing requests must also roll back earlier clears.
+      cause = error;
+      tx.abort();
+    }
+  };
+  try {
+    await done(tx);
+  } catch (err) {
+    throw cause ?? err;
+  }
+}
+
+export function kvSet<T>(key: string, value: T, expected: ProjectMeta | null): Promise<void> {
+  return writeWorkspace(expected, [], (tx) => tx.objectStore(STORE_KV).put(value, key));
 }
 
 export async function kvDel(key: string): Promise<void> {
@@ -96,11 +138,8 @@ export async function getPage<T>(key: string): Promise<T | undefined> {
   return wrap(db.transaction(STORE_PAGES, 'readonly').objectStore(STORE_PAGES).get(key) as IDBRequest<T | undefined>);
 }
 
-export async function putPage<T>(key: string, doc: T): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction(STORE_PAGES, 'readwrite');
-  tx.objectStore(STORE_PAGES).put(doc, key);
-  await done(tx);
+export function putPage<T>(key: string, doc: T, expected: ProjectMeta): Promise<void> {
+  return writeWorkspace(expected, [STORE_PAGES], (tx) => tx.objectStore(STORE_PAGES).put(doc, key));
 }
 
 export async function deletePage(key: string): Promise<void> {
@@ -134,6 +173,34 @@ export async function putImages(records: ImageRecord[]): Promise<void> {
   const store = tx.objectStore(STORE_IMAGES);
   for (const record of records) store.put(record);
   await done(tx);
+}
+
+/** The existing workspace must survive even a late quota error or a synchronous clone error. */
+export function replaceWorkspace(
+  expected: ProjectMeta | null,
+  values: Record<string, unknown>,
+  pages: Map<string, unknown>,
+  images: ImageRecord[],
+): Promise<void> {
+  return writeWorkspace(expected, [STORE_PAGES, STORE_IMAGES], (tx) => {
+    const kv = tx.objectStore(STORE_KV);
+    const docs = tx.objectStore(STORE_PAGES);
+    const assets = tx.objectStore(STORE_IMAGES);
+    kv.clear();
+    docs.clear();
+    assets.clear();
+    for (const [key, value] of Object.entries(values)) kv.put(value, key);
+    for (const [key, doc] of pages) docs.put(doc, key);
+    for (const record of images) assets.add(record);
+  });
+}
+
+/** Match against the same workspace that was open before reading and checking the files. */
+export function addWorkspaceImages(expected: ProjectMeta, records: ImageRecord[]): Promise<void> {
+  return writeWorkspace(expected, [STORE_IMAGES], (tx) => {
+    const store = tx.objectStore(STORE_IMAGES);
+    for (const record of records) store.add(record);
+  });
 }
 
 export async function getImage(key: string): Promise<ImageRecord | undefined> {

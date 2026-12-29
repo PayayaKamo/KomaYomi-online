@@ -14,6 +14,8 @@ type Props = {
   onOpen: (sel: Selection) => void;
   /** Previous/next page, crossing chapter boundaries like the [ / ] shortcuts. */
   onStep: (delta: number) => void;
+  hasPrevPage: boolean;
+  hasNextPage: boolean;
 };
 
 type Picker = 'volume' | 'chapter' | 'page' | null;
@@ -24,7 +26,7 @@ type Picker = 'volume' | 'chapter' | 'page' | null;
  * The pickers are listboxes: ↑/↓ (plus Home/End) move the highlight, Enter picks,
  * Esc closes and returns focus to the trigger.
  */
-export function CrumbNav({ library, selection, direction = 'rtl', onOpen, onStep }: Props) {
+export function CrumbNav({ library, selection, direction = 'rtl', onOpen, onStep, hasPrevPage, hasNextPage }: Props) {
   const { t, formatNumber } = useI18n();
   const [open, setOpen] = useState<Picker>(null);
   const [active, setActive] = useState(0);
@@ -249,20 +251,13 @@ export function CrumbNav({ library, selection, direction = 'rtl', onOpen, onStep
   // Vertical directions read downward, so the pager shows prev/next in reading order.
   const vertical = isVerticalReading(direction);
   const nextOnLeft = !vertical && isRightToLeft(direction);
-  // Match the [ / ] shortcuts: a chapter edge only ends the run when the neighbouring
-  // chapter has no body pages either.
-  const previousChapter = chapterIndex > 0 ? chapterItems[chapterIndex - 1] : null;
-  const nextChapter =
-    chapterIndex >= 0 && chapterIndex < chapterItems.length - 1 ? chapterItems[chapterIndex + 1] : null;
-  const prevDisabled = pageCount === 0 || (pagePosition <= 1 && !previousChapter?.pages.some((p) => !p.excluded));
-  const nextDisabled = pageCount === 0 || (pagePosition >= pageCount && !nextChapter?.pages.some((p) => !p.excluded));
   const prevButton = (
     <button
       type="button"
       onClick={() => onStep(-1)}
       title={t('app.prevPageTitle')}
       aria-label={t('app.prevPageTitle')}
-      disabled={prevDisabled}
+      disabled={!hasPrevPage}
     >
       {t('app.prevPage')}
     </button>
@@ -273,7 +268,7 @@ export function CrumbNav({ library, selection, direction = 'rtl', onOpen, onStep
       onClick={() => onStep(1)}
       title={t('app.nextPageTitle')}
       aria-label={t('app.nextPageTitle')}
-      disabled={nextDisabled}
+      disabled={!hasNextPage}
     >
       {t('app.nextPage')}
     </button>

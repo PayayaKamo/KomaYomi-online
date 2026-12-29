@@ -18,9 +18,12 @@ import { usePwaStatus } from './hooks/usePwaStatus';
 import { api, openProject } from './api';
 import { DemoProjectError, fetchDemoProject, isDemoProjectSource } from './static/demoProject';
 import type { DemoFailureCode } from './static/demoProject';
-import { getWorkspaceSummary } from './static/projectStore';
-import { pushRecent } from './lib/recent';
-import { DEFAULT_LANGUAGES, READING_DIRECTIONS, isRightToLeft, isVerticalReading } from './types';
+import { readMeta } from './static/projectStore';
+import type { ProjectMeta } from './static/db';
+import { readRecent, rememberPage, resolveRecent, writeRecent, type RecentPage } from './lib/recent';
+import { firstReadablePage, readingLibrary, readingSequence, selectionKey } from './lib/reading';
+import { pendingOutboxCount } from './lib/outbox';
+import { DEFAULT_LANGUAGES, READING_DIRECTIONS, SINGLE_CHAPTER, isRightToLeft, isVerticalReading } from './types';
 import type { Lang, Library, ReadingDirection } from './types';
 import { langLabel, readingLabel, useI18n } from './i18n';
 import type { Locale, MessageKey } from './i18n';
@@ -53,18 +56,20 @@ function arrowPageStep(dir: ReadingDirection, key: string): number {
 const SIDEBAR_PANE = { key: 'manga-memo.sidebar-width', min: 200, max: 420 };
 const NOTES_PANE = { key: 'manga-memo.notes-width', min: 260, max: 560 };
 
-/** Stable identity for the page a panel id belongs to. */
-const selectionKey = (s: { volume: string; chapter: string; pageIndex: number }) =>
-  `${s.volume}\u0000${s.chapter}\u0000${s.pageIndex}`;
-
 export default function App() {
   const { t, locale, setLocale, formatNumber } = useI18n();
   const [library, setLibrary] = useState<Library | null>(null);
+  const [project, setProject] = useState<ProjectMeta | null>(null);
+  const workspace = project?.workspaceId ?? project?.importedAt;
+  const [recent, setRecent] = useState<RecentPage[]>([]);
+  const [focusLang, setFocusLang] = useState<Lang>();
+  const sequence = useMemo(() => readingSequence(library), [library]);
   const [rootPath, setRootPath] = useState('');
   const [libError, setLibError] = useState<string | null>(null);
   /** Demo download/import progress; null when idle. */
   const [demoState, setDemoState] = useState<{ phase: 'download' | 'import'; done: number; total: number } | null>(null);
   const [demoError, setDemoError] = useState<string | null>(null);
+  const demoRequest = useRef<AbortController | null>(null);
   const [sel, setSel] = useState<Selection | null>(null);
   const [view, setView] = useState<AppView>('panels');
   const [langs, setLangsState] = useState<Lang[]>([...DEFAULT_LANGUAGES]);
@@ -91,33 +96,52 @@ export default function App() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [projectOpen, setProjectOpen] = useState(false);
+  const [projectTab, setProjectTab] = useState<'open' | 'save' | null>(null);
   const [pendingPanel, setPendingPanel] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(readThemeMode);
   /** Latest page state, read by the navigation guards declared below. */
   const pageRef = useRef<ReturnType<typeof usePage> | null>(null);
 
-  /**
-   * Confirm mode promises that nothing is written until ✓ is pressed, so leaving a page
-   * asks first instead of quietly saving behind the user's back. Resolves true when the
-   * caller may navigate.
-   */
+  // Finish even a debounced or in-flight write before changing the page or reading it for export.
   const confirmLeave = useCallback(async (): Promise<boolean> => {
     const cur = pageRef.current;
-    if (!cur || !cur.dirty || cur.saveMode !== 'confirm') return true;
+    if (!cur) return true;
+    if (cur.saveMode === 'auto' || !cur.dirty) return cur.flush();
     if (!window.confirm(t('app.leaveUnsaved'))) return false;
-    await cur.commit();
-    return true;
+    return cur.commit();
   }, [t]);
+  const prepareProject = useCallback(async () => {
+    if (!(await confirmLeave())) return false;
+    // A queued write belongs to the existing project. Never replay it into its replacement.
+    if (pendingOutboxCount()) throw new Error(t('online.pendingWrites'));
+    return true;
+  }, [confirmLeave, t]);
+  const showProject = (tab: 'open' | 'save' = 'open') => {
+    if (!demoRequest.current && !(readOnly && tab === 'save')) setProjectTab(tab);
+  };
+  const showExport = useCallback(() => {
+    void confirmLeave().then((ok) => ok && setExportOpen(true));
+  }, [confirmLeave]);
   const confirmLeaveRef = useRef(confirmLeave);
   /** The hash that matches what is on screen, used to undo a refused deep-link jump. */
   const hashRef = useRef(location.hash);
 
   /** On phones/tablets the library is a drawer: picking a page should reveal the stage. */
   const openSelection = useCallback(
-    (next: Selection) => {
+    (next: Selection, fromStart = false) => {
+      if (demoRequest.current) return;
       void confirmLeave().then((ok) => {
         if (!ok) return;
+        if (fromStart) {
+          setView('compare');
+          setOverlay(false);
+        }
+        detailPushed.current = false;
+        setLibError(null);
+        setPendingEdge(null);
+        setPendingPanel(null);
+        setSelected([]);
+        setDetailPanel(null);
         setSel(next);
         if (window.matchMedia('(max-width: 1024px)').matches) setSidebarOpen(false);
       });
@@ -131,10 +155,14 @@ export default function App() {
       if (!ok) return;
       setSel(null);
       setSelected([]);
+      setPendingEdge(null);
+      setPendingPanel(null);
       setView('panels');
       detailPushed.current = false;
       setDetailPanel(null);
-      setSidebarOpen(true);
+      setSidebarOpen(!window.matchMedia('(max-width: 1024px)').matches);
+      if (window.matchMedia('(max-width: 1180px)').matches) setNotesOpen(false);
+      hashRef.current = '';
       history.replaceState(null, '', `${location.pathname}${location.search}`);
     });
   }, [confirmLeave]);
@@ -157,15 +185,31 @@ export default function App() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  const pageState = usePage(sel, readOnly);
-  const outbox = useOutbox();
+  // Validate against the visible inventory before reading a page from a deep link.
+  const page = sel ? sequence.current(sel) : null;
+  const pageState = usePage(page ? sel : null, readOnly);
+  const outbox = useOutbox(pageState, readOnly);
   const pwa = usePwaStatus();
-  const { doc, page } = pageState;
+  const doc = sel && pageState.doc && selectionKey(pageState.doc) === selectionKey(sel) ? pageState.doc : null;
+  useEffect(() => {
+    if (!sel || !library || page) return;
+    setSel(null);
+    setPendingEdge(null);
+    setPendingPanel(null);
+    setDetailPanel(null);
+    setLibError(t('online.pageUnavailable'));
+    hashRef.current = '';
+    history.replaceState(null, '', `${location.pathname}${location.search}`);
+  }, [sel, library, page, t]);
 
   // Hash deep link: #/<volume>/<chapter>/<page (1-based)>[/<view>[/panel/<panelId>]],
   // for direct opening and sharing. The panel segment restores the detail view.
   useEffect(() => {
     const readHash = () => {
+      if (demoRequest.current || document.querySelector('.project-modal')) {
+        history.replaceState(null, '', hashRef.current || `${location.pathname}${location.search}`);
+        return;
+      }
       const link = parseDeepLink(location.hash);
       if (!link) return;
       const { volume, chapter, pageIndex } = link;
@@ -175,6 +219,9 @@ export default function App() {
           history.replaceState(null, '', hashRef.current || `${location.pathname}${location.search}`);
           return;
         }
+        setLibError(null);
+        setPendingEdge(null);
+        setPendingPanel(null);
         if (link.view) setView(link.view);
         if (!link.panelId) detailPushed.current = false;
         detailPageKey.current = link.panelId ? selectionKey(link) : '';
@@ -196,18 +243,24 @@ export default function App() {
     if (location.hash !== next) history.replaceState(null, '', next);
   }, [sel, view, detailPanel]);
 
-  // Remember the last page of each chapter for File → Recent.
-  useEffect(() => {
-    if (sel) pushRecent({ volume: sel.volume, chapter: sel.chapter, pageIndex: sel.pageIndex });
-  }, [sel]);
-
   const loadLibrary = useCallback(() => {
-    api
-      .library()
-      .then((res) => {
-        setLibrary(res.library);
+    Promise.all([api.library(), readMeta()])
+      .then(([res, meta]) => {
+        const visible = readingLibrary(res.library);
+        setLibrary(visible);
+        setProject(meta);
         setRootPath(res.root);
-        if (res.library.langOrder?.length) setLangsState(res.library.langOrder);
+        const rows = meta ? readRecent(meta.workspaceId ?? meta.importedAt) : [];
+        setRecent(rows);
+        const link = parseDeepLink(location.hash);
+        const saved = link && rows.find((row) => selectionKey(row) === selectionKey(link));
+        const display = saved && resolveRecent(visible, saved);
+        if (display && saved) {
+          setLangsState(display.languages);
+          setOverlay(saved.overlay === true);
+          setFocusLang(display.focusLang);
+          if (link?.view === 'compare' && !link.panelId) setPendingPanel(display.panelId);
+        } else if (visible.langOrder?.length) setLangsState(visible.langOrder);
         setLibError(null);
       })
       .catch((err: unknown) => setLibError(err instanceof Error ? err.message : String(err)));
@@ -235,86 +288,70 @@ export default function App() {
     loadTags();
   }, [loadLibrary, loadTags]);
 
-  /** After opening a project the old selection may not exist any more. */
-  const reloadWorkspace = useCallback(() => {
-    setSel(null);
-    setSelected([]);
-    loadLibrary();
-    loadTags();
-  }, [loadLibrary, loadTags]);
-
-  /**
-   * Landing shortcut: download the demo .mnproj on demand (or reuse the cached archive),
-   * import it into IndexedDB and jump straight into the three-language compare view.
-   * Replacing an existing workspace asks first.
-   */
-  const loadDemo = useCallback(async () => {
-    if (demoState) return;
-    const current = pageRef.current;
-    if (current?.dirty && current.saveMode === 'confirm' && !window.confirm(t('app.leaveUnsaved'))) return;
-    setDemoError(null);
+  const activateProject = useCallback((raw: Library, meta: ProjectMeta) => {
+    const next = readingLibrary(raw);
+    const first = firstReadablePage(next);
+    setLibrary(next);
+    setProject(meta);
+    setRecent(readRecent(meta.workspaceId ?? meta.importedAt));
+    setRootPath(next.root);
+    setOverlay(false);
+    setFocusLang(undefined);
+    setLangsState(next.langOrder?.length ? next.langOrder : [...DEFAULT_LANGUAGES]);
     setLibError(null);
+    setDemoError(null);
+    setSelected([]);
+    setPendingEdge(null);
+    setPendingPanel(null);
+    detailPushed.current = false;
+    setDetailPanel(null);
+    setSel(first);
+    setView('compare');
+    if (first && window.matchMedia('(max-width: 1024px)').matches) setSidebarOpen(false);
+    if (!first) {
+      hashRef.current = '';
+      history.replaceState(null, '', `${location.pathname}${location.search}`);
+    }
+    loadTags();
+  }, [loadTags]);
+
+  const loadDemo = useCallback(async () => {
+    if (demoRequest.current) return;
+    const request = new AbortController();
+    demoRequest.current = request;
+    setDemoError(null);
+    setDemoState({ phase: 'download', done: 0, total: 0 });
     try {
-      const summary = await getWorkspaceSummary();
-      // The demo is already in IndexedDB: reopen it instead of importing 68 MB again.
-      if (isDemoProjectSource(summary?.meta.sourceFile)) {
+      const meta = await readMeta();
+      if (request.signal.aborted) return;
+      if (meta && isDemoProjectSource(meta.sourceFile)) {
         const loaded = await api.library();
-        setLibrary(loaded.library);
-        setRootPath(loaded.root);
-        if (loaded.library.langOrder?.length) setLangsState(loaded.library.langOrder);
-        loadTags();
-        setSelected([]);
-        detailPushed.current = false;
-        setDetailPanel(null);
-        const cachedFirst = loaded.library.volumes[0]?.chapters[0];
-        if (cachedFirst) {
-          setSel({ volume: cachedFirst.volume, chapter: cachedFirst.chapter, pageIndex: 0 });
-          setView('compare');
-        }
+        if (!request.signal.aborted) activateProject(loaded.library, meta);
         return;
       }
-      if (summary && !window.confirm(t('online.replaceWarning'))) return;
-      setDemoState({ phase: 'download', done: 0, total: 0 });
-      const file = await fetchDemoProject((received, total) =>
-        setDemoState((prev) =>
-          prev?.phase === 'download' ? { phase: 'download', done: received, total } : prev,
-        ),
-      );
+      if (readOnly) return;
+      if (meta && !window.confirm(t('online.replaceWarning'))) return;
+      if (!(await prepareProject()) || request.signal.aborted) return;
+      const file = await fetchDemoProject((done, total) => {
+        if (!request.signal.aborted) setDemoState({ phase: 'download', done, total });
+      }, request.signal);
+      if (request.signal.aborted) return;
       setDemoState({ phase: 'import', done: 0, total: 0 });
       const result = await openProject(file, {
-        onProgress: (_phase, done, total) =>
-          setDemoState({ phase: 'import', done, total: total || 0 }),
+        onProgress: (_phase, done, total) => setDemoState({ phase: 'import', done, total }),
       });
-      setLibrary(result.library);
-      setRootPath(result.library.root);
-      if (result.library.langOrder?.length) setLangsState(result.library.langOrder);
-      loadTags();
-      setSelected([]);
-      detailPushed.current = false;
-      setDetailPanel(null);
-      const first = result.library.volumes[0]?.chapters[0];
-      if (first) {
-        setSel({ volume: first.volume, chapter: first.chapter, pageIndex: 0 });
-        setView('compare');
-      }
+      activateProject(result.library, result.meta);
     } catch (err) {
-      setDemoError(
-        err instanceof DemoProjectError
+      if (!request.signal.aborted) {
+        setDemoError(err instanceof DemoProjectError
           ? t(DEMO_ERROR_KEYS[err.code])
-          : err instanceof Error
-            ? err.message
-            : String(err),
-      );
+          : err instanceof Error ? err.message : String(err));
+      }
     } finally {
+      demoRequest.current = null;
       setDemoState(null);
     }
-  }, [demoState, loadTags, t]);
-
-  // Refresh the gallery badge once the page is first written to disk.
-  useEffect(() => {
-    if (pageState.exists) loadLibrary();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pageState.exists]);
+  }, [activateProject, prepareProject, readOnly, t]);
 
   useEffect(() => {
     if (!doc) return;
@@ -322,21 +359,21 @@ export default function App() {
   }, [doc?.panels, doc]);
 
   // Navigation guards read the freshest page state without re-creating the callbacks.
-  useEffect(() => {
+  useLayoutEffect(() => {
     pageRef.current = pageState;
     confirmLeaveRef.current = confirmLeave;
   }, [pageState, confirmLeave]);
 
-  // In confirm mode, warn before leaving with pending edits; autosave mode needs no guard.
+  // Autosave can also leave unsaved changes when storage fails or another tab imports a new project.
   useEffect(() => {
-    if (!pageState.dirty || pageState.saveMode !== 'confirm') return;
+    if (!pageState.dirty || (pageState.saveMode === 'auto' && !pageState.error)) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = '';
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [pageState.dirty, pageState.saveMode]);
+  }, [pageState.dirty, pageState.saveMode, pageState.error]);
 
   const ordered = useMemo(
     () => (doc ? applyGroupOrder(sortPanels(doc.panels, doc.readingDirection), doc.groups) : []),
@@ -348,23 +385,67 @@ export default function App() {
   const panelLabel =
     primaryIndex >= 0 ? t('format.panel', { number: formatNumber(primaryIndex + 1) }) : t('notes.thisPanel');
 
-  // Notes-overview jump: switch page first, then select the target panel once panels load,
+  const resumeReading = useCallback((entry: RecentPage) => {
+    const saved = resolveRecent(library, entry);
+    if (!saved || demoRequest.current) return;
+    void confirmLeave().then((ok) => {
+      if (!ok) return;
+      const next = { volume: entry.volume, chapter: entry.chapter, pageIndex: entry.pageIndex };
+      const detail = entry.detail === true ? saved.panelId : null;
+      setLibError(null);
+      setPendingEdge(null);
+      detailPushed.current = false;
+      detailPageKey.current = detail ? selectionKey(next) : '';
+      setSel(next);
+      setView(saved.view);
+      setOverlay(entry.overlay === true);
+      setLangsState(saved.languages);
+      setFocusLang(saved.focusLang);
+      setSelected([]);
+      setPendingPanel(saved.panelId);
+      setDetailPanel(detail);
+      if (window.matchMedia('(max-width: 1024px)').matches) setSidebarOpen(false);
+      if (window.matchMedia('(max-width: 1180px)').matches) setNotesOpen(false);
+    });
+  }, [library, confirmLeave]);
+
+  // Wait for the page and pending navigation to settle. Never record a failed or cancelled jump.
+  const loaded = !!doc;
+  const savedPanel = view === 'compare' ? detailPanel ?? primaryPanel?.id : undefined;
+  const panelNumber = savedPanel ? ordered.findIndex((panel) => panel.id === savedPanel) + 1 : 0;
+  useEffect(() => {
+    if (!sel || !workspace || !loaded || pendingEdge || pendingPanel || (savedPanel && !panelNumber)) return;
+    setRecent(rememberPage({
+      workspace, volume: sel.volume, chapter: sel.chapter, pageIndex: sel.pageIndex,
+      view, panelId: savedPanel, panelNumber: panelNumber || undefined,
+      detail: !!detailPanel, overlay, langs, focusLang,
+    }));
+  }, [workspace, sel, loaded, pendingEdge, pendingPanel, savedPanel, panelNumber, view, detailPanel, overlay, langs, focusLang]);
+
+  // Resume or notes jump: switch page first, then select the target panel once panels load,
   // so the "prune invalid selection" effect cannot swallow the selection.
   useEffect(() => {
     if (!doc || !pendingPanel) return;
     if (doc.panels.some((p) => p.id === pendingPanel)) {
       setSelected([pendingPanel]);
-      setPendingPanel(null);
+      requestAnimationFrame(() => document.getElementById(`panel-${pendingPanel}`)?.scrollIntoView({ block: 'center' }));
     }
+    setPendingPanel(null);
   }, [doc, pendingPanel]);
 
   const jumpTo = useCallback(
     (sel2: Selection, panelId: string | null) => {
+      if (demoRequest.current) return;
       void confirmLeave().then((ok) => {
         if (!ok) return;
+        detailPushed.current = false;
+        setPendingEdge(null);
+        setSelected([]);
+        setDetailPanel(null);
         setSel(sel2);
         setPendingPanel(panelId);
         if (panelId) setView('compare');
+        if (window.matchMedia('(max-width: 1180px)').matches) setNotesOpen(false);
       });
     },
     [confirmLeave],
@@ -375,62 +456,25 @@ export default function App() {
     pageState.mutate((d) => ({ ...d, readingDirection: dir }));
   };
 
-  /** Next page in reading order (crossing chapter boundaries), or null at the very start/end. */
-  const adjacentSelection = useCallback(
-    (delta: number): Selection | null => {
-      if (!library || !sel) return null;
-      const vol = library.volumes.find((v) => v.id === sel.volume);
-      if (!vol) return null;
-      const ci = vol.chapters.findIndex((c) => c.chapter === sel.chapter);
-      const chapter = vol.chapters[ci];
-      if (!chapter) return null;
-      // Pages excluded by preprocessing are skipped in both directions.
-      const body = chapter.pages.filter((p) => !p.excluded);
-      const position = body.findIndex((p) => p.index === sel.pageIndex);
-      const nextPosition = position + delta;
-      if (position >= 0 && nextPosition >= 0 && nextPosition < body.length) {
-        return { ...sel, pageIndex: body[nextPosition].index };
-      }
-      const nextChapter = vol.chapters[ci + (delta > 0 ? 1 : -1)];
-      const nextBody = nextChapter?.pages.filter((p) => !p.excluded) ?? [];
-      if (!nextChapter || !nextBody.length) return null;
-      return {
-        volume: sel.volume,
-        chapter: nextChapter.chapter,
-        pageIndex: delta > 0 ? nextBody[0].index : nextBody[nextBody.length - 1].index,
-      };
-    },
-    [library, sel],
-  );
+  // The toolbar, keyboard, full pages and detail view share one ordered sequence.
+  // Only explicit panel steps skip pages that have no panels.
+  const goPage = useCallback((delta: number) => {
+    const next = sequence.adjacent(sel, delta);
+    if (next) openSelection(next);
+  }, [sequence, sel, openSelection]);
 
-  const goPage = useCallback(
-    (delta: number) => {
-      const next = adjacentSelection(delta);
-      if (!next) return;
-      void confirmLeave().then((ok) => ok && setSel(next));
-    },
-    [adjacentSelection, confirmLeave],
-  );
-
-  /**
-   * Panel navigation that runs past a page edge: land on the first/last panel of the
-   * neighbouring page instead of doing nothing. The target panel is picked once its
-   * panels are loaded, so reading order (including group order) is respected.
-   */
-  const goPanelEdge = useCallback(
-    (dir: -1 | 1) => {
-      const next = adjacentSelection(dir);
-      if (!next) return;
-      void confirmLeave().then((ok) => {
-        if (!ok) return;
-        // The detail view follows the page turn instead of closing on the page change.
-        if (detailPanel) detailPageKey.current = selectionKey(next);
-        setPendingEdge({ sel: next, edge: dir > 0 ? 'first' : 'last' });
-        setSel(next);
-      });
-    },
-    [adjacentSelection, confirmLeave, detailPanel],
-  );
+  const goPanelEdge = useCallback((dir: -1 | 1, panelsOnly = true) => {
+    const next = sequence.adjacent(sel, dir, panelsOnly);
+    if (!next) return;
+    void confirmLeave().then((ok) => {
+      if (!ok) return;
+      // Back now points to a different page. Closing the detail should stay on this one.
+      detailPushed.current = false;
+      if (detailPanel) detailPageKey.current = selectionKey(next);
+      setPendingEdge({ sel: next, edge: dir > 0 ? 'first' : 'last' });
+      setSel(next);
+    });
+  }, [sequence, sel, confirmLeave, detailPanel]);
 
   // Apply the pending edge as soon as the target page's panels are on screen.
   // Layout effect: the detail view must swap to the new panel before paint, without
@@ -455,17 +499,9 @@ export default function App() {
       });
       return;
     }
-    if (!detailPanel) {
-      setPendingEdge(null);
-      return;
-    }
-    // A page opened for the first time is detected in the background: wait for its
-    // panels instead of dropping the detail view on an empty page.
-    const timer = window.setTimeout(() => {
-      setPendingEdge(null);
-      setDetailPanel(null);
-    }, 3000);
-    return () => window.clearTimeout(timer);
+    // The browser edition does not run a background panel detector.
+    setPendingEdge(null);
+    setDetailPanel(null);
   }, [doc, ordered, pendingEdge, detailPanel]);
 
   // Panel ids only exist on one page: switching pages closes the detail view.
@@ -526,8 +562,8 @@ export default function App() {
   // Detail-view navigation: step through this page first, then onto the neighbouring
   // page's last/first panel. The callbacks are undefined only at the very start/end.
   const detailIndex = detailPanel ? ordered.findIndex((p) => p.id === detailPanel) : -1;
-  const hasPrevPage = Boolean(adjacentSelection(-1));
-  const hasNextPage = Boolean(adjacentSelection(1));
+  const hasPrevPage = Boolean(sequence.adjacent(sel, -1));
+  const hasNextPage = Boolean(sequence.adjacent(sel, 1));
   const stepDetailPanel = useCallback(
     (dir: -1 | 1) => {
       if (detailIndex < 0) return;
@@ -540,25 +576,27 @@ export default function App() {
     },
     [detailIndex, ordered, goPanelEdge],
   );
-  const detailPrevPanel = detailIndex >= 0 && (detailIndex > 0 || hasPrevPage) ? () => stepDetailPanel(-1) : undefined;
+  const detailPrevPanel = detailIndex >= 0 && (detailIndex > 0 || sequence.adjacent(sel, -1, true))
+    ? () => stepDetailPanel(-1) : undefined;
   const detailNextPanel =
-    detailIndex >= 0 && (detailIndex < ordered.length - 1 || hasNextPage) ? () => stepDetailPanel(1) : undefined;
-  const detailPrevPage = hasPrevPage ? () => goPanelEdge(-1) : undefined;
-  const detailNextPage = hasNextPage ? () => goPanelEdge(1) : undefined;
+    detailIndex >= 0 && (detailIndex < ordered.length - 1 || sequence.adjacent(sel, 1, true))
+      ? () => stepDetailPanel(1) : undefined;
+  const detailPrevPage = hasPrevPage ? () => goPanelEdge(-1, false) : undefined;
+  const detailNextPage = hasNextPage ? () => goPanelEdge(1, false) : undefined;
 
   /** Switching to read mode saves what was already edited, then turns the workspace into a viewer. */
   const switchAppMode = useCallback(
     async (next: AppMode) => {
-      if (next === appMode) return;
+      if (next === appMode || demoRequest.current) return;
       if (next === 'read') {
-        if (pageState.dirty) await pageState.commit();
+        if (!(await confirmLeave())) return;
         setSelected([]);
         setSettingsOpen(false);
       }
       setAppMode(next);
       setAppModeState(next);
     },
-    [appMode, pageState],
+    [appMode, confirmLeave],
   );
 
   // Destructured so the shortcut effect depends on the callbacks themselves
@@ -568,7 +606,7 @@ export default function App() {
 
   // Keyboard shortcuts (ignored while an input has focus): [ ] page, P panels, C compare,
   // O original, S sidebar, N notes, E export.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
@@ -577,7 +615,7 @@ export default function App() {
       if (detailPanel) return;
       // Handled lower in the tree (panel nudging, dialogs) — do not page-turn on top of it.
       if (e.defaultPrevented) return;
-      const modalOpen = Boolean(document.querySelector('.modal-backdrop'));
+      if (document.querySelector('.modal-backdrop')) return;
       if (e.ctrlKey || e.metaKey) {
         // Undo/redo only exist for authoring; a read-only viewer has nothing to revert.
         if (readOnly) return;
@@ -595,7 +633,7 @@ export default function App() {
       if (e.altKey) return;
       // Arrows turn pages along the page's reading direction: RTL reads leftward,
       // TTB reads downward. Modals keep their own keyboard handling.
-      if (e.key.startsWith('Arrow') && doc && !modalOpen) {
+      if (e.key.startsWith('Arrow') && doc) {
         const step = arrowPageStep(doc.readingDirection, e.key);
         if (step) {
           e.preventDefault();
@@ -615,12 +653,12 @@ export default function App() {
       else if (key === 'o') setView('original');
       else if (key === 's') setSidebarOpen((v) => !v);
       else if (key === 'n') setNotesOpen((v) => !v);
-      else if (key === 'e' && doc) setExportOpen(true);
+      else if (key === 'e' && doc) showExport();
       else if (e.key === '?') setHelpOpen((v) => !v);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [doc, goPage, undoPage, redoPage, detailPanel, readOnly]);
+  }, [doc, goPage, undoPage, redoPage, detailPanel, readOnly, showExport]);
 
   // Library-wide language order; the runtime list grows with whatever the scan finds.
   const allLangs = useMemo<Lang[]>(
@@ -663,12 +701,15 @@ export default function App() {
           </button>
           <FileMenu
             library={library}
-            selection={sel}
-            dirty={pageState.dirty}
+            recent={recent}
+            onChangeRecent={(rows) => {
+              setRecent(rows);
+              if (workspace) writeRecent(workspace, rows);
+            }}
             hasDoc={Boolean(doc)}
-            onOpenSelection={openSelection}
-            onOpenProject={() => setProjectOpen(true)}
-            onExport={() => setExportOpen(true)}
+            onOpenSelection={resumeReading}
+            onOpenProject={showProject}
+            onExport={showExport}
             onSave={() => void pageState.commit()}
             readOnly={readOnly}
           />
@@ -715,6 +756,8 @@ export default function App() {
               direction={doc?.readingDirection}
               onOpen={openSelection}
               onStep={goPage}
+              hasPrevPage={hasPrevPage}
+              hasNextPage={hasNextPage}
             />
           )}
           {doc && (
@@ -735,8 +778,8 @@ export default function App() {
             <button
               type="button"
               className="outbox-chip"
-              disabled={outbox.syncing}
-              onClick={() => void outbox.replay()}
+              disabled={readOnly || outbox.syncing}
+              onClick={() => void outbox.replay(true)}
               title={outbox.error ?? t('outbox.retryTitle')}
             >
               {outbox.syncing ? t('outbox.syncing') : t('outbox.pending', { count: formatNumber(outbox.count) })}
@@ -749,6 +792,7 @@ export default function App() {
             <button
               type="button"
               className={!readOnly ? 'on' : ''}
+              disabled={!!demoState}
               title={t('mode.editHint')}
               onClick={() => void switchAppMode('edit')}
             >
@@ -757,6 +801,7 @@ export default function App() {
             <button
               type="button"
               className={readOnly ? 'on' : ''}
+              disabled={!!demoState}
               title={t('mode.readHint')}
               onClick={() => void switchAppMode('read')}
             >
@@ -835,11 +880,11 @@ export default function App() {
       >
         <Sidebar
           library={library}
+          readOnly={readOnly}
           rootPath={rootPath}
           selection={sel}
           onOpen={openSelection}
-          onReload={() => reloadWorkspace()}
-          dirty={pageState.dirty}
+          onOpenProject={() => showProject()}
         />
         {sidebarOpen && (
           <div
@@ -907,11 +952,16 @@ export default function App() {
           {!sel ? (
             <Welcome
               library={library}
-              onOpen={openSelection}
-              onOpenProject={() => setProjectOpen(true)}
+              readOnly={readOnly}
+              demoOpen={isDemoProjectSource(project?.sourceFile)}
+              recent={recent}
+              onResume={resumeReading}
+              onOpen={(first) => openSelection(first, true)}
+              onOpenProject={() => showProject()}
               demoState={demoState}
               demoError={demoError}
               onLoadDemo={() => void loadDemo()}
+              onCancelDemo={() => demoRequest.current?.abort()}
               onDismissDemoError={() => setDemoError(null)}
             />
           ) : pageState.loading ? (
@@ -927,6 +977,7 @@ export default function App() {
                 selected={selected}
                 setSelected={setSelected}
                 onReload={pageState.reload}
+                onBeforeApply={confirmLeave}
                 saveMode={pageState.saveMode}
                 setSaveMode={pageState.setSaveMode}
                 dirty={pageState.dirty}
@@ -940,12 +991,15 @@ export default function App() {
                 allLangs={allLangs}
                 readOnly={readOnly}
               />
-            ) : view === 'compare' ? (
+            ) : view === 'compare' && doc.panels.length > 0 ? (
               <CompareTab
+                preferredLang={focusLang}
+                onFocusLang={setFocusLang}
                 doc={doc}
                 page={page}
                 mutate={pageState.mutate}
                 reload={pageState.reload}
+                onBeforeApply={confirmLeave}
                 selected={selected}
                 setSelected={setSelected}
                 langs={langs}
@@ -970,6 +1024,9 @@ export default function App() {
               />
             ) : (
               <OriginalTab
+                preferredLang={focusLang}
+                onFocusLang={setFocusLang}
+                comparingWholePage={view === 'compare'}
                 doc={doc}
                 page={page}
                 langs={langs}
@@ -985,6 +1042,8 @@ export default function App() {
         </main>
 
         <NotesPanel
+          unsaved={pageState.dirty}
+          onFlush={pageState.saveMode === 'auto' ? pageState.flush : undefined}
           doc={doc}
           panel={primaryPanel}
           panelLabel={panelLabel}
@@ -992,6 +1051,7 @@ export default function App() {
           tagStats={tagStats}
           library={library}
           languages={langs}
+          canJump={(target) => !!sequence.current(target)}
           onJump={jumpTo}
           onClose={() => setNotesOpen(false)}
           readOnly={readOnly}
@@ -1020,8 +1080,16 @@ export default function App() {
 
       <AboutDialog open={aboutOpen} onClose={() => setAboutOpen(false)} />
 
-      {projectOpen && (
-        <ProjectDialog dirty={pageState.dirty} onClose={() => setProjectOpen(false)} onImported={reloadWorkspace} />
+      {projectTab && (
+        <ProjectDialog
+          initialTab={projectTab}
+          onClose={() => setProjectTab(null)}
+          onImported={activateProject}
+          onRelinked={(next) => setLibrary(readingLibrary(next))}
+          onBeforeTransfer={prepareProject}
+          pageError={pageState.dirty ? pageState.error : null}
+          readOnly={readOnly}
+        />
       )}
 
       {pwa.updateReady && (
@@ -1033,7 +1101,14 @@ export default function App() {
         </div>
       )}
 
-      {sel && availableLangs.length === 0 && <div className="banner error floating">{t('app.noImages')}</div>}
+      {page && availableLangs.length === 0 && (
+        <div className="banner error floating">
+          {t('app.noImages')}
+          <button type="button" className="btn tiny" onClick={() => showProject()}>
+            {t('sidebar.projectFile')}
+          </button>
+        </div>
+      )}
 
       {availableLangs.length > 0 && missingLangs.length > 0 && sel && (
         <div className="banner info floating">
@@ -1156,23 +1231,35 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
 
 function Welcome({
   library,
+  readOnly,
+  demoOpen,
+  recent,
+  onResume,
   onOpen,
   onOpenProject,
   demoState,
   demoError,
   onLoadDemo,
+  onCancelDemo,
   onDismissDemoError,
 }: {
   library: Library | null;
+  readOnly: boolean;
+  demoOpen: boolean;
+  recent: RecentPage[];
+  onResume: (entry: RecentPage) => void;
   onOpen: (sel: Selection) => void;
   onOpenProject: () => void;
   demoState: { phase: 'download' | 'import'; done: number; total: number } | null;
   demoError: string | null;
   onLoadDemo: () => void;
+  onCancelDemo: () => void;
   onDismissDemoError: () => void;
 }) {
   const { t, formatNumber } = useI18n();
-  const first = library?.volumes[0]?.chapters[0];
+  const first = firstReadablePage(library);
+  const last = recent.find((entry) => resolveRecent(library, entry));
+  const resume = last && resolveRecent(library, last);
   const demoBusy = demoState !== null;
   const demoPercent =
     demoState?.phase === 'download' && demoState.total > 0
@@ -1183,14 +1270,36 @@ function Welcome({
       <div className="welcome-hero">
         <h1>{t('online.welcomeTitle')}</h1>
         <p>{t('online.welcomeDesc')}</p>
+        {last && resume && (
+          <button type="button" className="resume-reading" onClick={() => onResume(last)} disabled={demoBusy}>
+            {resume.thumbnail && <img src={resume.thumbnail} alt="" />}
+            <span className="resume-info">
+              <strong>{t('online.resume')}</strong>
+              <span className="resume-title">
+                {resume.volume.title} · {resume.chapter.title || (last.chapter === SINGLE_CHAPTER
+                  ? t('sidebar.singleChapter') : t('format.chapter', { chapter: last.chapter }))}
+              </span>
+              <span className="muted">
+                {t('online.resumePage', { page: formatNumber(resume.position), total: formatNumber(resume.total) })}
+                {resume.panelId && last.panelNumber ? ` · ${t('format.panel', { number: formatNumber(last.panelNumber) })}` : ''}
+                {' · '}{resume.view === 'compare'
+                  ? t(resume.panelId && last.detail ? 'detail.title' : 'app.tabCompare')
+                  : t(resume.view === 'original' ? 'app.tabOriginal' : 'app.tabPanels')}
+              </span>
+              <progress value={resume.position} max={resume.total} />
+            </span>
+            <span className="resume-arrow" aria-hidden="true">›</span>
+          </button>
+        )}
         <div className="welcome-actions">
           {first && (
             <button
               type="button"
-              className="btn primary large"
-              onClick={() => onOpen({ volume: first.volume, chapter: first.chapter, pageIndex: 0 })}
+              className={resume ? 'btn large' : 'btn primary large'}
+              disabled={demoBusy}
+              onClick={() => onOpen(first)}
             >
-              {t('app.welcome.start', {
+              {resume ? t('online.startOver') : t('app.welcome.start', {
                 volume: first.volume,
                 chapter: t('format.chapter', { chapter: first.chapter }),
               })}
@@ -1200,11 +1309,11 @@ function Welcome({
             type="button"
             className={`btn large ${first ? '' : 'primary'}`}
             onClick={onLoadDemo}
-            disabled={demoBusy}
+            disabled={demoBusy || (readOnly && !demoOpen)}
           >
             {demoBusy ? t('online.demoBusy') : t('online.demoButton')}
           </button>
-          <button type="button" className="btn large" onClick={onOpenProject}>
+          <button type="button" className="btn large" onClick={onOpenProject} disabled={demoBusy || readOnly}>
             {t('online.openProjectButton')}
           </button>
         </div>
@@ -1219,6 +1328,11 @@ function Welcome({
             </span>
             {demoPercent !== null && <progress value={demoPercent} max={100} />}
             {demoState.phase === 'download' && demoPercent === null && <progress />}
+            {demoState.phase === 'download' && (
+              <button type="button" className="btn tiny" onClick={onCancelDemo}>
+                {t('common.cancel')}
+              </button>
+            )}
             {demoState.phase === 'import' && demoState.total > 0 && (
               <span className="muted">
                 {t('online.demoImportProgress', {
@@ -1229,11 +1343,11 @@ function Welcome({
             )}
           </div>
         )}
-        <p className="welcome-demo-hint muted">{t('online.demoHint')}</p>
+        <p className="welcome-demo-hint muted">{t(readOnly ? 'online.readOnlyOpen' : 'online.demoHint')}</p>
         {demoError && (
           <div className="banner error welcome-demo-error">
             <span>{t('online.demoFailed', { error: demoError })}</span>
-            <button type="button" className="btn small" onClick={onLoadDemo} disabled={demoBusy}>
+            <button type="button" className="btn small" onClick={onLoadDemo} disabled={demoBusy || readOnly}>
               {t('online.demoRetry')}
             </button>
             <button

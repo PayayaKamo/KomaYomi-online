@@ -15,6 +15,8 @@ import type { ResizeHandle } from '../lib/geometry';
 import { api } from '../api';
 import type { HistorySource } from '../api';
 import { formatDate, formatNumber, langLabel, useI18n } from '../i18n';
+import { ANNOTATION_PAGE_RECT, annotationMatchesLang, annotationsForLang } from '../../shared/annotations';
+import { AnnotationOverlay } from './AnnotationOverlay';
 import type { MessageKey } from '../i18n';
 import { ANNOTATION_COLORS, ANNOTATION_TOOL_ORDER, ANNOTATION_TOOLS, AnnotationLayer } from './AnnotationLayer';
 import type { AnnotationTool } from './AnnotationLayer';
@@ -33,6 +35,7 @@ type Props = {
   selected: string[];
   setSelected: (ids: string[]) => void;
   onReload: () => void;
+  onBeforeApply: () => Promise<boolean>;
   /** auto = debounced autosave; confirm = only saves via ✓ or Enter. */
   saveMode: 'auto' | 'confirm';
   setSaveMode: (mode: 'auto' | 'confirm') => void;
@@ -142,6 +145,7 @@ export function PanelsTab({
   selected,
   setSelected,
   onReload,
+  onBeforeApply,
   saveMode,
   setSaveMode,
   dirty,
@@ -178,6 +182,7 @@ export function PanelsTab({
   const [annTool, setAnnTool] = useState<AnnotationTool>('select');
   const [annSelected, setAnnSelected] = useState<string | null>(null);
   const [annColor, setAnnColor] = useState(ANNOTATION_COLORS[0]);
+  const [annShared, setAnnShared] = useState(false);
 
   const annSurface = useAnnSurface();
   /** Annotations belong to the reading view by default; the workspace opts in. */
@@ -235,15 +240,16 @@ export function PanelsTab({
   }, [metaOpen]);
 
   const annotations = doc.annotations ?? [];
+  const laneAnnotations = annotationsForLang(annotations, refLang);
   // Older pages have no flag; annotations were visible by default before the toggle existed.
   const annotationsVisible = annAllowed && doc.annotationsVisible !== false && sections.ann;
 
   useEffect(() => {
-    if (!annAllowed) {
+    if (!annEditable || !annotationsVisible) {
       setAnnTool('select');
       setAnnSelected(null);
     }
-  }, [annAllowed]);
+  }, [annEditable, annotationsVisible]);
 
   const applyAnnotations = useCallback(
     (updater: (list: NonNullable<PageDoc['annotations']>) => NonNullable<PageDoc['annotations']>) => {
@@ -696,7 +702,7 @@ export function PanelsTab({
     setTplBusy(true);
     try {
       // Flush unsaved edits first so applying a template cannot silently drop them.
-      await api.savePage(doc);
+      if (!(await onBeforeApply())) return;
       const res = await api.applyPanelTemplate(
         selectedTpl,
         doc.volume,
@@ -746,9 +752,10 @@ export function PanelsTab({
   };
 
   const clearAnnotations = () => {
-    if (!annotations.length) return;
-    if (!window.confirm(t('ann.clearConfirm', { count: formatNumber(annotations.length) }))) return;
-    applyAnnotations(() => []);
+    if (!laneAnnotations.length) return;
+    const count = formatNumber(laneAnnotations.length);
+    if (!window.confirm(t('ann.clearLaneConfirm', { count, lang: langLabel(refLang) }))) return;
+    applyAnnotations((list) => list.filter((a) => !annotationMatchesLang(a, refLang)));
     setAnnSelected(null);
   };
 
@@ -943,7 +950,7 @@ export function PanelsTab({
                   >
                     ✓
                   </button>
-                  <button type="button" className="btn danger" onClick={onDiscard} title={t('panels.discardTitle')}>
+                  <button type="button" className="btn danger" onClick={onDiscard} disabled={saving} title={t('panels.discardTitle')}>
                     ×
                   </button>
                 </>
@@ -1123,7 +1130,7 @@ export function PanelsTab({
           {secMenuOpen && (
             <div className="sec-pop" role="group" aria-label={t('panels.display')}>
               <div className="sec-pop-head">{t('panels.displayHint')}</div>
-              {PANEL_SECTIONS.filter((id) => id !== 'ann' || annAllowed).map((id) => (
+              {PANEL_SECTIONS.filter((id) => id === 'ann' ? annAllowed : !readOnly || id === 'path').map((id) => (
                 <label key={id} className="sec-pop-item">
                   <input
                     type="checkbox"
@@ -1336,6 +1343,15 @@ export function PanelsTab({
                   />
                 ))}
               </div>
+              <button
+                type="button"
+                className={`btn tiny ${annShared ? 'on' : ''}`}
+                aria-pressed={annShared}
+                title={t('ann.allLangsHint')}
+                onClick={() => setAnnShared((shared) => !shared)}
+              >
+                {t('ann.allLangs')}
+              </button>
               <button type="button" className="btn tiny danger" onClick={deleteAnnotation} disabled={!annSelected}>
                 {t('ann.delete')}
               </button>
@@ -1343,9 +1359,9 @@ export function PanelsTab({
                 type="button"
                 className="btn tiny danger"
                 onClick={clearAnnotations}
-                disabled={!annotations.length}
+                disabled={!annotationsVisible || !laneAnnotations.length}
               >
-                {t('ann.clear')}
+                {t('ann.clearLane')}
               </button>
               <span className="muted tiny ann-hint">
                 {!annotationsVisible
@@ -1359,7 +1375,7 @@ export function PanelsTab({
         </div>
       )}
 
-      <div className="groups-panel">
+      {!readOnly && <div className="groups-panel">
         <div className="groups-head">
           <button
             type="button"
@@ -1460,7 +1476,7 @@ export function PanelsTab({
           ) : (
             <div className="muted tiny groups-empty">{t('groups.empty')}</div>
           ))}
-      </div>
+      </div>}
 
       <div className="stage-scroll">
         {!url ? (
@@ -1470,6 +1486,7 @@ export function PanelsTab({
             <div
               className={`shot ${annTool !== 'select' ? 'ann-drawing' : ''}`}
               ref={shotRef}
+              style={readOnly ? { touchAction: 'pan-y' } : undefined}
               onPointerDown={startMarquee}
               onDoubleClick={(e) => {
                 if (readOnly || annTool !== 'select') return;
@@ -1488,6 +1505,8 @@ export function PanelsTab({
                 <AnnotationLayer
                   annotations={annotations}
                   visible={annotationsVisible}
+                  lang={refLang}
+                  shareLangs={annShared}
                   tool={annTool}
                   color={annColor}
                   width={0.0035}
@@ -1497,6 +1516,11 @@ export function PanelsTab({
                   onSelect={setAnnSelected}
                   onChange={applyAnnotations}
                 />
+              )}
+              {imgLoaded && readOnly && annotationsVisible && (
+                <div className="ann-crop-layer">
+                  <AnnotationOverlay annotations={annotations} panels={doc.panels} rect={ANNOTATION_PAGE_RECT} lang={refLang} />
+                </div>
               )}
               {imgLoaded &&
                 doc.panels.map((panel) => {
@@ -1511,12 +1535,13 @@ export function PanelsTab({
                         width: `${panel.rect.w * 100}%`,
                         height: `${panel.rect.h * 100}%`,
                         borderColor: groupColorMap.get(panel.id),
+                        ...(readOnly && { cursor: 'pointer', touchAction: 'pan-y' }),
                       }}
                       onPointerDown={(e) => startDrag(e, panel, 'move')}
                       onDoubleClick={(e) => e.stopPropagation()}
                     >
                       {showNumbers && <em className="pnum">{numberMap.get(panel.id)}</em>}
-                      {isSel &&
+                      {isSel && !readOnly &&
                         HANDLES.map((h) => (
                           <span key={h} className={`handle h-${h}`} onPointerDown={(e) => startDrag(e, panel, h)} />
                         ))}
@@ -1542,7 +1567,7 @@ export function PanelsTab({
                 </div>
               )}
             </div>
-            {doc.panels.length === 0 && <div className="stage-hint">{t('panels.stageHint')}</div>}
+            {!readOnly && doc.panels.length === 0 && <div className="stage-hint">{t('panels.stageHint')}</div>}
           </div>
         )}
       </div>
@@ -1554,10 +1579,10 @@ export function PanelsTab({
           {t('panels.statusTotalAfter')}
           {selected.length > 0 && t('panels.statusSelected', { count: formatNumber(selected.length) })}
         </span>
-        <span className="muted">{t('panels.statusMarquee')}</span>
-        <span className="muted">{t('panels.statusEdit')}</span>
+        {!readOnly && <span className="muted">{t('panels.statusMarquee')}</span>}
+        <span className="muted">{t(readOnly ? 'mode.readOnlyHint' : 'panels.statusEdit')}</span>
       </div>
-      {orderOpen && (
+      {orderOpen && !readOnly && (
         <PanelOrderDialog
           panels={sortPanels(doc.panels, doc.readingDirection)}
           selectedId={selected.length === 1 ? selected[0] : null}

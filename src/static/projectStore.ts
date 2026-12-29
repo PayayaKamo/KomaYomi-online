@@ -1,20 +1,20 @@
-import { strToU8, unzip, zipSync } from 'fflate';
-import type { PageDoc, Lang, Library, PageEntry, ReadingDirection, VolumeEntry, PageKind } from '../../shared/types.ts';
+import { strToU8, unzip, zipSync, type Zippable } from 'fflate';
+import type {
+  PageDoc, Lang, Library, PageEntry, ReadingDirection, VolumeEntry, VolumeOverride, PageKind,
+} from '../../shared/types.ts';
 import { PAGE_KINDS } from '../../shared/types.ts';
-import { migrateManifestV0 } from '../../shared/migrations.ts';
-import { CURRENT_SCHEMA_VERSION, prepareExchange, readReadingDirection } from '../../shared/format.ts';
+import { CURRENT_SCHEMA_VERSION, prepareExchange, readReadingDirection, validateExchange } from '../../shared/format.ts';
 import {
-  allImageIndex,
-  allPageKeys,
-  clearAll,
-  getImage,
+  addWorkspaceImages,
+  allImages,
+  allPageDocs,
+  assertSameWorkspace,
   getPage,
-  kvDel,
   kvGet,
   kvSet,
-  putImages,
   putPage,
-  type ImageIndexEntry,
+  replaceWorkspace,
+  WorkspaceChangedError,
   type ImageRecord,
   type ProjectMeta,
 } from './db.ts';
@@ -25,21 +25,12 @@ const ALL_LANGS: Lang[] = ['ja', 'zh', 'en'];
 const KEY_PROJECT = 'project';
 const KEY_LANG_ORDER = 'langOrder';
 const KEY_LIBRARY = 'library-cache';
+const KEY_DESKTOP_FILES = 'desktop-files';
 
 export type LibraryConfig = {
-  volumes?: Record<
-    string,
-    {
-      title?: string;
-      dirs?: Partial<Record<Lang, string>>;
-      defaultDirection?: ReadingDirection;
-      chapters?: Record<
-        string,
-        { title?: string; order?: number[]; excluded?: number[]; kinds?: Record<string, string> }
-      >;
-    }
-  >;
+  volumes?: Record<string, VolumeOverride>;
   langOrder?: Lang[];
+  noteTypes?: Library['noteTypes'];
 };
 
 type ManifestImage = {
@@ -70,6 +61,14 @@ export type ProjectManifest = {
   appVersion?: string;
   language?: { volumes?: Record<string, Record<string, string>>; resolved?: Record<string, Record<string, string>> };
   inventory: { volumes: ManifestInventoryVolume[]; images: ManifestImage[]; pageCount?: number };
+  notes?: { pages?: number; noteCount?: number; annotationCount?: number; text?: string };
+};
+
+/** Older workspaces contain only a library. Keep the original manifest even for unattached files. */
+type StoredLibrary = {
+  library: Library;
+  manifest?: ProjectManifest;
+  config?: Record<string, unknown>;
 };
 
 export type ImportProgress = (phase: 'read' | 'pages' | 'images', done: number, total: number) => void;
@@ -171,102 +170,101 @@ export function pageKey(volume: string, chapter: string, pageIndex: number): str
 /* Object URLs                                                          */
 /* ------------------------------------------------------------------ */
 
-const urlCache = new Map<string, string>();
+let urlCache = new Map<string, string>();
 
 function imageKey(entry: { volume: string; chapter: string; pageIndex: number; lang: string }): string {
   return `${entry.volume}/${entry.chapter}/${entry.pageIndex}/${entry.lang}`;
 }
 
-async function imageUrl(entry: ImageIndexEntry): Promise<string | undefined> {
-  const key = imageKey(entry);
-  const cached = urlCache.get(key);
-  if (cached) return cached;
-  const record = await getImage(key);
-  if (!record) return undefined;
-  const url = URL.createObjectURL(record.blob);
-  urlCache.set(key, url);
-  return url;
+function revokeUrls(urls: Map<string, string>): void {
+  for (const url of urls.values()) URL.revokeObjectURL(url);
+  urls.clear();
 }
 
 export function releaseImageUrls(): void {
-  for (const url of urlCache.values()) URL.revokeObjectURL(url);
-  urlCache.clear();
+  cachedLibrary = null;
+  revokeUrls(urlCache);
 }
 
 /* ------------------------------------------------------------------ */
 /* Workspace state                                                      */
 /* ------------------------------------------------------------------ */
 
-let cachedMeta: ProjectMeta | null = null;
+let cachedMeta: ProjectMeta | null | undefined;
 let cachedLibrary: Library | null = null;
 
 export async function readMeta(): Promise<ProjectMeta | null> {
-  if (cachedMeta) return cachedMeta;
-  cachedMeta = (await kvGet<ProjectMeta>(KEY_PROJECT)) ?? null;
+  if (cachedMeta !== undefined) return cachedMeta;
+  const meta = await kvGet<ProjectMeta>(KEY_PROJECT);
+  if (cachedMeta === undefined) cachedMeta = meta ?? null;
   return cachedMeta;
+}
+
+/** Only the inventory is persisted. Resolve URLs and annotation badges identically on import and reload. */
+function hydrateLibrary(
+  inventory: Library,
+  records: ImageRecord[],
+  docs: Iterable<PageDoc>,
+  urls: Map<string, string>,
+): Library {
+  const panels = new Map<string, number>();
+  for (const doc of docs) panels.set(pageKey(doc.volume, doc.chapter, doc.pageIndex), doc.panels?.length ?? 0);
+  const byKey = new Map(records.map((record) => [record.key, record]));
+  const volumes = inventory.volumes.map((volume) => ({
+    ...volume,
+    chapters: volume.chapters.map((chapter) => ({
+      ...chapter,
+      pages: chapter.pages.map((page) => {
+        const key = pageKey(volume.id, chapter.chapter, page.index);
+        const files: PageEntry['files'] = {};
+        const filenames = { ...page.filenames };
+        const warnings: string[] = [];
+        for (const lang of volume.languages) {
+          const record = byKey.get(`${key}/${lang}`);
+          if (!record) {
+            if (filenames[lang]) warnings.push(`Page ${page.index + 1} has no image for language "${lang}".`);
+            continue;
+          }
+          const url = urls.get(record.key) ?? URL.createObjectURL(record.blob);
+          urls.set(record.key, url);
+          files[lang] = url;
+          filenames[lang] = record.name;
+        }
+        return {
+          ...page, files, filenames, warnings,
+          missing: Object.keys(filenames).filter((lang) => !files[lang]),
+          annotated: panels.has(key), panelCount: panels.get(key) ?? 0,
+        };
+      }),
+    })),
+  }));
+  return { ...inventory, volumes };
 }
 
 export async function loadLibrary(): Promise<Library | null> {
   if (cachedLibrary) return cachedLibrary;
   const meta = await readMeta();
   if (!meta) return null;
-  const raw = await kvGet<{ library: Library }>(KEY_LIBRARY);
+  const [raw, records, docs, preferred] = await Promise.all([
+    kvGet<StoredLibrary>(KEY_LIBRARY),
+    allImages(),
+    allPageDocs<PageDoc>(),
+    kvGet<Lang[]>(KEY_LANG_ORDER),
+  ]);
+  if (meta !== cachedMeta) return loadLibrary();
   if (!raw) return null;
-  const [imageIndex, annotatedKeys] = await Promise.all([allImageIndex(), allPageKeys()]);
-  const annotated = new Set(annotatedKeys);
-  const langOrder = normalizeLangOrder((await kvGet<Lang[]>(KEY_LANG_ORDER)) ?? raw.library.langOrder);
-  const byPage = new Map<string, ImageIndexEntry[]>();
-  for (const entry of imageIndex) {
-    const id = `${entry.volume}/${entry.chapter}/${entry.pageIndex}`;
-    const list = byPage.get(id) ?? [];
-    list.push(entry);
-    byPage.set(id, list);
-  }
-
-  const volumes: VolumeEntry[] = [];
-  for (const volume of raw.library.volumes) {
-    const chapters = [];
-    for (const chapter of volume.chapters) {
-      const pages: PageEntry[] = [];
-      for (const page of chapter.pages) {
-        const files: Partial<Record<Lang, string>> = {};
-        const filenames: Partial<Record<Lang, string>> = {};
-        const entries = byPage.get(pageKey(volume.id, chapter.chapter, page.index)) ?? [];
-        for (const entry of entries) {
-          const lang = entry.lang as Lang;
-          const url = await imageUrl(entry);
-          if (url) {
-            files[lang] = url;
-            filenames[lang] = entry.name;
-          }
-        }
-        const warnings: string[] = [];
-        for (const lang of volume.languages) {
-          if (files[lang]) continue;
-          if (entries.some((entry) => entry.lang === lang)) {
-            warnings.push(`Page ${page.index + 1} has no image for language "${lang}".`);
-          }
-        }
-        pages.push({
-          ...page,
-          files,
-          filenames,
-          warnings,
-          annotated: annotated.has(pageKey(volume.id, chapter.chapter, page.index)),
-        });
-      }
-      chapters.push({ ...chapter, pages });
-    }
-    volumes.push({ ...volume, chapters });
-  }
-
-  cachedLibrary = { ...raw.library, root: meta.projectName, langOrder, volumes };
+  const langOrder = normalizeLangOrder(preferred ?? raw.library.langOrder, raw.library.languages);
+  const config = configData(raw.config ?? {});
+  const volumes = raw.library.volumes.map((volume) => ({
+    ...volume,
+    hiddenChapters: hiddenChapters(config.volumes?.[volume.id]),
+  }));
+  cachedLibrary = hydrateLibrary({ ...raw.library, volumes, root: meta.projectName, langOrder }, records, docs, urlCache);
   return cachedLibrary;
 }
 
 export function invalidateWorkspace(): void {
-  cachedMeta = null;
-  cachedLibrary = null;
+  cachedMeta = undefined;
   releaseImageUrls();
 }
 
@@ -276,23 +274,29 @@ export async function getWorkspaceSummary(): Promise<{
   chapters: number;
   pages: number;
   images: number;
+  missingImages: number;
   annotated: number;
 } | null> {
   const meta = await readMeta();
   if (!meta) return null;
   const library = await loadLibrary();
   if (!library) return null;
-  const [images, annotated] = await Promise.all([allImageIndex(), allPageKeys()]);
+  const chapters = library.volumes.flatMap((volume) => volume.chapters);
+  const pages = chapters.flatMap((chapter) => chapter.pages);
+  let images = 0;
+  let missingImages = 0;
+  for (const page of pages) {
+    images += Object.keys(page.files).length;
+    missingImages += Object.keys(page.filenames).filter((lang) => !page.files[lang]).length;
+  }
   return {
     meta,
     volumes: library.volumes.length,
-    chapters: library.volumes.reduce((sum, vol) => sum + vol.chapters.length, 0),
-    pages: library.volumes.reduce(
-      (sum, vol) => sum + vol.chapters.reduce((inner, chapter) => inner + chapter.pages.length, 0),
-      0,
-    ),
-    images: images.length,
-    annotated: annotated.length,
+    chapters: chapters.length,
+    pages: pages.length,
+    images,
+    missingImages,
+    annotated: pages.filter((page) => page.annotated).length,
   };
 }
 
@@ -301,7 +305,7 @@ export async function getWorkspaceSummary(): Promise<{
 /* ------------------------------------------------------------------ */
 
 export async function saveLangOrder(langOrder: Lang[]): Promise<void> {
-  await kvSet(KEY_LANG_ORDER, langOrder);
+  await kvSet(KEY_LANG_ORDER, langOrder, await readMeta());
   if (cachedLibrary) cachedLibrary = { ...cachedLibrary, langOrder };
 }
 
@@ -331,18 +335,26 @@ export function createDefaultDoc(
 }
 
 export async function readPageDoc(parts: PageKeyParts): Promise<PageDoc | undefined> {
-  return getPage<PageDoc>(pageKey(parts.volume, parts.chapter, parts.pageIndex));
+  const expected = await readMeta();
+  const doc = await getPage<PageDoc>(pageKey(parts.volume, parts.chapter, parts.pageIndex));
+  assertSameWorkspace(expected, await kvGet<ProjectMeta>(KEY_PROJECT));
+  return doc;
 }
 
 export async function writePageDoc(doc: PageDoc): Promise<void> {
-  await putPage(pageKey(doc.volume, doc.chapter, doc.pageIndex), doc);
+  const meta = await readMeta();
+  if (!meta) throw new WorkspaceChangedError();
+  await putPage(pageKey(doc.volume, doc.chapter, doc.pageIndex), doc, meta);
   if (cachedLibrary) {
     for (const volume of cachedLibrary.volumes) {
       if (volume.id !== doc.volume) continue;
       for (const chapter of volume.chapters) {
         if (chapter.chapter !== doc.chapter) continue;
         for (const page of chapter.pages) {
-          if (page.index === doc.pageIndex) page.annotated = true;
+          if (page.index === doc.pageIndex) {
+            page.annotated = true;
+            page.panelCount = doc.panels.length;
+          }
         }
       }
     }
@@ -353,61 +365,128 @@ export async function writePageDoc(doc: PageDoc): Promise<void> {
 /* Import                                                               */
 /* ------------------------------------------------------------------ */
 
-function normalizeManifest(raw: unknown): { manifest: ProjectManifest; migrated: boolean } {
+function normalizeManifest(raw: unknown): ProjectManifest {
   if (!isRecord(raw)) throw new Error('manifest.json is missing or not a JSON object.');
-  const version = Number(raw.schemaVersion) || 0;
-  const base = version < 1 ? migrateManifestV0(raw) : raw;
-  if (!isRecord(base.inventory)) throw new Error('manifest.json has no inventory. This is not a KomaYomi project.');
-  const manifest = base as unknown as ProjectManifest;
-  manifest.storageMode = manifest.storageMode === 'packaged' ? 'packaged' : 'reference';
-  manifest.schemaVersion = CURRENT_SCHEMA_VERSION.mnproj;
-  manifest.inventory.images = Array.isArray(manifest.inventory.images) ? manifest.inventory.images : [];
-  manifest.inventory.volumes = Array.isArray(manifest.inventory.volumes) ? manifest.inventory.volumes : [];
-  manifest.language = isRecord(manifest.language) ? manifest.language : { volumes: {}, resolved: {} };
-  for (const image of manifest.inventory.images) {
-    image.volume = String(image.volume ?? '');
-    image.chapter = String(image.chapter ?? '');
-    image.pageIndex = Number(image.pageIndex) || 0;
-    image.lang = String(image.lang ?? 'ja');
-    image.name = String(image.name ?? '');
-    if (image.path) image.path = normalizePath(String(image.path));
+  const inventory = isRecord(raw.inventory) ? raw.inventory : {};
+  if (![raw.images, inventory.volumes, inventory.images].some(Array.isArray)) {
+    throw new Error('manifest.json has no inventory. This is not a KomaYomi project.');
   }
-  return { manifest, migrated: version < 1 };
+  const manifest = prepareExchange('mnproj', raw, { strict: false }).value as unknown as ProjectManifest;
+  manifest.language = { volumes: {}, resolved: {}, ...manifest.language };
+  manifest.inventory.volumes ??= [];
+  manifest.inventory.images ??= [];
+  for (const volume of manifest.inventory.volumes) volume.chapters ??= [];
+  const check = validateExchange('mnproj', manifest);
+  if (!check.ok) throw new Error(`Invalid manifest.json: ${check.errors.slice(0, 5).join(', ')}`);
+  const keys = new Set<string>();
+  for (const image of manifest.inventory.images) {
+    const key = imageKey(image);
+    if (keys.has(key)) throw new Error(`Duplicate project image: ${key}`);
+    keys.add(key);
+  }
+  return manifest;
 }
 
-function readConfig(files: Record<string, Uint8Array>): LibraryConfig {
+function readConfig(files: Record<string, Uint8Array>): Record<string, unknown> {
   const entry = files['config/library.json'];
   if (!entry) return {};
-  try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(entry));
-    if (isRecord(parsed) && isRecord(parsed.data)) return parsed.data as LibraryConfig;
-    return isRecord(parsed) ? (parsed as LibraryConfig) : {};
-  } catch {
-    return {};
-  }
+  const parsed: unknown = JSON.parse(new TextDecoder().decode(entry));
+  if (!isRecord(parsed)) throw new Error('config/library.json is not a JSON object.');
+  return parsed;
 }
 
-function pickImageFile(
-  image: ManifestImage,
-  byPath: Map<string, File>,
-  byName: Map<string, File[]>,
-): File | undefined {
-  const wanted = image.path ? normalizePath(image.path) : '';
-  if (wanted) {
-    for (const [path, file] of byPath) {
-      if (path === wanted || path.endsWith(`/${wanted}`)) return file;
+function configData(config: Record<string, unknown>): LibraryConfig {
+  return (isRecord(config.data) ? config.data : config) as LibraryConfig;
+}
+
+/** The online edition does not edit desktop templates, presets or page history. */
+function desktopFiles(files: Record<string, Uint8Array>, warnings: string[]): Record<string, Uint8Array> {
+  const preserved: Record<string, Uint8Array> = {};
+  for (const [name, bytes] of Object.entries(files)) {
+    if (!/^(templates|presets|history)\/.+\.json$/.test(name)) continue;
+    if (name.split('/').some((part) => !part || part === '.' || part === '..' || /[\\:\0]/.test(part))) continue;
+    try {
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      if (isRecord(parsed) || Array.isArray(parsed)) preserved[name] = bytes;
+    } catch {
+      warnings.push(`Skipped invalid JSON: ${name}`);
     }
   }
-  const candidates = byName.get(image.name.toLowerCase()) ?? [];
-  if (candidates.length === 1) return candidates[0];
-  if (image.size) {
-    const sized = candidates.find((file) => file.size === image.size);
-    if (sized) return sized;
+  return preserved;
+}
+
+function referencePath(image: ManifestImage, dir?: string): string {
+  return image.path || `raw/${image.volume}/${dir || image.lang}/${image.chapter}/${image.name}`;
+}
+
+/** Allow picking a parent or a subfolder, but never select the first of several equally good matches. */
+function imagePicker(manifest: ProjectManifest, files: File[]) {
+  const groups = new Map<string, { files: File[]; images: ManifestImage[] }>();
+  for (const file of files) {
+    const name = file.name.toLowerCase();
+    if (!groups.has(name)) groups.set(name, { files: [], images: [] });
+    groups.get(name)!.files.push(file);
   }
-  return candidates[0];
+  const groupFor = (image: ManifestImage) => {
+    const filename = image.path && normalizePath(image.path).split('/').pop();
+    return groups.get(filename || image.name.toLowerCase());
+  };
+  for (const image of manifest.inventory.images) groupFor(image)?.images.push(image);
+
+  function score(image: ManifestImage, file: File): number {
+    if (image.size && image.size !== file.size) return 0;
+    const dir = manifest.language?.resolved?.[image.volume]?.[image.lang];
+    const wanted = normalizePath(referencePath(image, dir)).split('/');
+    const path = normalizePath(file.webkitRelativePath || file.name).split('/');
+    let depth = 0;
+    while (depth < path.length && depth < wanted.length && path.at(-1 - depth) === wanted.at(-1 - depth)) depth++;
+    return depth;
+  }
+
+  const hashes = new Map<File, string>();
+  return async (image: ManifestImage): Promise<File | undefined> => {
+    const group = groupFor(image);
+    if (!group) return;
+    const candidates = group.files
+      .map((file) => ({ file, rank: score(image, file) }))
+      .filter(({ rank }) => rank > 0)
+      .sort((a, b) => b.rank - a.rank);
+    if (image.sha1 && /^[a-f\d]{40}$/i.test(image.sha1) && globalThis.crypto?.subtle) {
+      for (const { file } of candidates) {
+        if (!hashes.has(file)) {
+          const bytes = await crypto.subtle.digest('SHA-1', await file.arrayBuffer());
+          hashes.set(file, Array.from(new Uint8Array(bytes), (n) => n.toString(16).padStart(2, '0')).join(''));
+        }
+        if (hashes.get(file) === image.sha1.toLowerCase()) return file;
+      }
+      return;
+    }
+    const match = candidates[0];
+    if (!match || candidates[1]?.rank === match.rank) return;
+    // A single picked 01.jpg is still ambiguous if multiple pages/languages expect 01.jpg.
+    if (group.images.some((other) => other !== image && score(other, match.file) >= match.rank)) return;
+    return match.file;
+  };
+}
+
+function imageRecord(image: ManifestImage, blob: Blob): ImageRecord {
+  const { volume, chapter, pageIndex, lang, name } = image;
+  const mime = blob.type || mimeOf(name);
+  return {
+    key: imageKey(image),
+    volume,
+    chapter,
+    pageIndex,
+    lang,
+    name,
+    mime,
+    size: blob.size,
+    blob: blob.type === mime ? blob : blob.slice(0, blob.size, mime),
+  };
 }
 
 export async function importProjectFile(file: File, options: ImportOptions = {}): Promise<ImportResult> {
+  const previous = await readMeta();
   const progress = options.onProgress ?? (() => undefined);
   progress('read', 0, 1);
   const buffer = new Uint8Array(await file.arrayBuffer());
@@ -422,17 +501,13 @@ export async function importProjectFile(file: File, options: ImportOptions = {})
   } catch {
     throw new Error('manifest.json is not valid JSON.');
   }
-  const { manifest } = normalizeManifest(manifestRaw);
+  const manifest = normalizeManifest(manifestRaw);
   const config = readConfig(files);
   const warnings: string[] = [];
-  if (manifest.storageMode === 'reference') {
-    warnings.push(
-      'This is a reference project: images live in the original folder. Pick that folder during import to attach them.',
-    );
-  }
+  const desktop = desktopFiles(files, warnings);
 
   const pageEntries = Object.keys(files).filter((name) => name.startsWith('pages/') && name.endsWith('.json'));
-  const pageDocs: PageDoc[] = [];
+  const pageDocs = new Map<string, PageDoc>();
   for (const name of pageEntries) {
     const rel = name.slice('pages/'.length, -'.json'.length);
     const parts = rel.split('/');
@@ -452,75 +527,29 @@ export async function importProjectFile(file: File, options: ImportOptions = {})
       doc.pageIndex = pageIndex;
       doc.panels = Array.isArray(doc.panels) ? doc.panels : [];
       doc.notes = Array.isArray(doc.notes) ? doc.notes : [];
-      pageDocs.push(doc);
+      pageDocs.set(pageKey(doc.volume, doc.chapter, pageIndex), doc);
     } catch {
       warnings.push(`Skipped invalid page JSON: ${name}`);
     }
   }
 
-  const imageFiles = options.imageFiles ?? [];
-  const byPath = new Map<string, File>();
-  const byName = new Map<string, File[]>();
-  for (const picked of imageFiles) {
-    const rel = normalizePath((picked as File & { webkitRelativePath?: string }).webkitRelativePath || picked.name);
-    byPath.set(rel, picked);
-    const list = byName.get(picked.name.toLowerCase()) ?? [];
-    list.push(picked);
-    byName.set(picked.name.toLowerCase(), list);
-  }
-
+  const pick = imagePicker(manifest, options.imageFiles ?? []);
   const records: ImageRecord[] = [];
-  const missing: string[] = [];
-  let done = 0;
-  for (const image of manifest.inventory.images) {
-    const key = `${image.volume}/${image.chapter}/${image.pageIndex}/${image.lang}`;
+  const images = manifest.inventory.images;
+  for (const [i, image] of images.entries()) {
     let blob: Blob | undefined;
     if (manifest.storageMode === 'packaged' && image.asset) {
       const asset = files[image.asset] ?? files[`assets/${image.asset}`];
-      if (asset) blob = new Blob([asset as BlobPart], { type: mimeOf(image.asset) });
+      if (asset) blob = new Blob([asset as BlobPart], { type: mimeOf(image.name) });
     }
-    if (!blob) {
-      const picked = pickImageFile(image, byPath, byName);
-      if (picked) {
-        const type = picked.type || mimeOf(picked.name);
-        blob = picked.type === type ? picked : picked.slice(0, picked.size, type);
-      }
-    }
-    if (!blob) {
-      missing.push(`${image.volume}/${image.chapter}/${image.name}`);
-      continue;
-    }
-    records.push({
-      key,
-      volume: image.volume,
-      chapter: image.chapter,
-      pageIndex: image.pageIndex,
-      lang: image.lang,
-      name: image.name,
-      mime: blob.type || mimeOf(image.name),
-      size: blob.size,
-      blob,
-    });
-    done += 1;
-    if (done % 8 === 0) progress('images', done, manifest.inventory.images.length);
+    blob ??= await pick(image);
+    if (blob) records.push(imageRecord(image, blob));
+    if ((i + 1) % 8 === 0) progress('images', i + 1, images.length);
   }
-  if (missing.length) {
-    warnings.push(
-      `${missing.length} image${missing.length === 1 ? '' : 's'} could not be found. Affected pages show a missing-image placeholder.`,
-    );
-  }
-
-  // Rebuilding from scratch keeps the workspace consistent with the opened project.
-  await clearAll();
-  for (const doc of pageDocs) await putPage(pageKey(doc.volume, doc.chapter, doc.pageIndex), doc);
-  // One transaction per batch: a few dozen image writes are much faster than one per image.
-  for (let i = 0; i < records.length; i += 12) {
-    await putImages(records.slice(i, i + 12));
-    progress('images', Math.min(records.length, i + 12), manifest.inventory.images.length);
-  }
-  progress('images', records.length, manifest.inventory.images.length);
+  progress('images', images.length, images.length);
 
   const meta: ProjectMeta = {
+    workspaceId: globalThis.crypto?.randomUUID?.(),
     projectName: manifest.name?.trim() || file.name.replace(/\.mnproj$/i, ''),
     storageMode: manifest.storageMode,
     importedAt: new Date().toISOString(),
@@ -528,27 +557,83 @@ export async function importProjectFile(file: File, options: ImportOptions = {})
     note: manifest.createdAt ? `Project created ${manifest.createdAt.slice(0, 10)}` : undefined,
   };
 
-  const library = buildLibrary(manifest, config, records);
-  await kvSet(KEY_PROJECT, meta);
-  await kvSet(KEY_LIBRARY, { library });
-  await kvDel(KEY_LANG_ORDER);
+  const inventory = buildLibrary(manifest, configData(config), meta.projectName);
+  const urls = new Map<string, string>();
+  let library: Library;
+  try {
+    // Stage even the object URLs before clearing any old data. A failed import leaves the
+    // original pages on screen with their URLs intact and the original IndexedDB data on disk.
+    library = hydrateLibrary(inventory, records, pageDocs.values(), urls);
+    await replaceWorkspace(
+      previous,
+      { [KEY_PROJECT]: meta, [KEY_LIBRARY]: { library: inventory, manifest, config }, [KEY_DESKTOP_FILES]: desktop },
+      pageDocs,
+      records,
+    );
+  } catch (err) {
+    revokeUrls(urls);
+    throw err;
+  }
+  releaseImageUrls();
+  urlCache = urls;
   cachedMeta = meta;
-  // `buildLibrary` already created the object URLs, so keep its cache warm.
-  cachedLibrary = null;
-
+  cachedLibrary = library;
   return {
     meta,
     library,
     warnings,
-    pages: pageDocs.length,
+    pages: library.volumes.reduce((sum, vol) => sum + vol.chapters.reduce((n, ch) => n + ch.pages.length, 0), 0),
     images: records.length,
-    missingImages: missing.length,
+    missingImages: images.length - records.length,
   };
 }
 
-function buildLibrary(manifest: ProjectManifest, config: LibraryConfig, records: ImageRecord[]): Library {
-  const imageMap = new Map<string, ImageRecord>();
-  for (const record of records) imageMap.set(record.key, record);
+/** Attach only absent image slots. Existing images, page edits and language preferences stay untouched. */
+export async function attachMissingImages(files: File[]): Promise<{
+  library: Library;
+  added: number;
+  missingImages: number;
+}> {
+  const meta = await readMeta();
+  const library = await loadLibrary();
+  if (!meta || !library) throw new Error('There is no project opened in this browser yet.');
+  const stored = await kvGet<StoredLibrary>(KEY_LIBRARY);
+  if (!stored?.manifest) return { library, added: 0, missingImages: 0 };
+  const records = await allImages();
+  const present = new Set(records.map((record) => record.key));
+  const missing = stored.manifest.inventory.images.filter((image) => !present.has(imageKey(image)));
+  const pick = imagePicker(stored.manifest, files);
+  const added: ImageRecord[] = [];
+  for (const image of missing) {
+    const file = await pick(image);
+    if (file) added.push(imageRecord(image, file));
+  }
+  if (!added.length) return { library, added: 0, missingImages: missing.length };
+
+  const docs = await allPageDocs<PageDoc>();
+  if (cachedMeta !== meta) throw new WorkspaceChangedError();
+  const urls = new Map(urlCache);
+  try {
+    const next = hydrateLibrary(library, [...records, ...added], docs, urls);
+    await addWorkspaceImages(meta, added);
+    cachedLibrary = next;
+    urlCache = urls;
+    return { library: next, added: added.length, missingImages: missing.length - added.length };
+  } catch (err) {
+    for (const record of added) {
+      const url = urls.get(record.key);
+      if (url) URL.revokeObjectURL(url);
+    }
+    throw err;
+  }
+}
+
+function hiddenChapters(config?: VolumeOverride): string[] {
+  return Object.keys(config?.chapters ?? {}).filter((id) => config?.chapters?.[id]?.hidden);
+}
+
+function buildLibrary(manifest: ProjectManifest, config: LibraryConfig, root: string): Library {
+  const imageMap = new Map(manifest.inventory.images.map((image) => [imageKey(image), image]));
 
   const discovered = new Set<Lang>();
   const manifestVolumes = new Map(manifest.inventory.volumes.map((volume) => [volume.volume, volume]));
@@ -568,6 +653,7 @@ function buildLibrary(manifest: ProjectManifest, config: LibraryConfig, records:
     const override = config.volumes?.[volumeId] ?? {};
     const images = imagesByVolume.get(volumeId) ?? [];
     const langDirs: Partial<Record<Lang, string>> = {
+      ...manifest.language?.resolved?.[volumeId],
       ...(inventoryVolume?.langDirs as Partial<Record<Lang, string>> | undefined),
       ...(manifest.language?.volumes?.[volumeId] as Partial<Record<Lang, string>> | undefined),
       ...(override.dirs ?? {}),
@@ -600,37 +686,24 @@ function buildLibrary(manifest: ProjectManifest, config: LibraryConfig, records:
       );
       const pages: PageEntry[] = [];
       for (let index = 0; index <= maxPage; index += 1) {
-        const files: Partial<Record<Lang, string>> = {};
         const filenames: Partial<Record<Lang, string>> = {};
-        const warnings: string[] = [];
         for (const lang of languages) {
-          const record = imageMap.get(`${volumeId}/${chapterId}/${index}/${lang}`);
-          if (!record) {
-            if (chapterImages.some((image) => image.lang === lang)) {
-              warnings.push(`Page ${index + 1} has no image for language "${lang}".`);
-            }
-            continue;
-          }
-          files[lang] = URL.createObjectURL(record.blob);
-          urlCache.set(record.key, files[lang]!);
-          filenames[lang] = record.name;
+          const image = imageMap.get(`${volumeId}/${chapterId}/${index}/${lang}`);
+          if (image) filenames[lang] = image.name;
         }
-        pages.push({ index, files, filenames, warnings, annotated: false });
+        pages.push({ index, files: {}, filenames, warnings: [], annotated: false });
       }
       const excluded = new Set(chapterOverride.excluded ?? []);
-      const ordered = chapterOverride.order?.length
-        ? [
-            ...chapterOverride.order
-              .map((index) => pages.find((page) => page.index === index))
-              .filter((page): page is PageEntry => Boolean(page)),
-            ...pages.filter((page) => !chapterOverride.order!.includes(page.index)),
-          ]
+      const order = new Set(chapterOverride.order);
+      const ordered = order.size
+        ? [...Array.from(order, (index) => pages[index]).filter(Boolean), ...pages.filter((page) => !order.has(page.index))]
         : pages;
       return {
         id: `${volumeId}/${chapterId}`,
         volume: volumeId,
         chapter: chapterId,
         title: chapterOverride.title?.trim() || undefined,
+        pageOffsets: chapterOverride.pageOffsets,
         pages: ordered.map((page) => {
           const kind = chapterOverride.kinds?.[String(page.index)];
           return {
@@ -646,6 +719,8 @@ function buildLibrary(manifest: ProjectManifest, config: LibraryConfig, records:
     volumes.push({
       id: volumeId,
       title: override.title?.trim() || volumeId,
+      series: override.series,
+      hiddenChapters: hiddenChapters(override),
       chapters,
       warnings: [],
       langDirs,
@@ -656,7 +731,7 @@ function buildLibrary(manifest: ProjectManifest, config: LibraryConfig, records:
   }
 
   const langOrder = normalizeLangOrder(config.langOrder, [...discovered]);
-  return { root: 'browser', languages: langOrder, langOrder, volumes };
+  return { root, languages: langOrder, langOrder, volumes, noteTypes: config.noteTypes };
 }
 
 /* ------------------------------------------------------------------ */
@@ -669,87 +744,134 @@ export type ExportProjectOptions = {
   onProgress?: ImportProgress;
 };
 
+export class MissingImagesError extends Error {
+  readonly missingImages: number;
+
+  constructor(missingImages: number) {
+    super(`Cannot package the project: ${missingImages} missing image(s).`);
+    this.name = 'MissingImagesError';
+    this.missingImages = missingImages;
+  }
+}
+
+/** Recover settings available in a pre-manifest workspace, where the source config was not stored. */
+function legacyConfig(library: Library): LibraryConfig {
+  const volumes: Record<string, VolumeOverride> = {};
+  for (const volume of library.volumes) {
+    const chapters: NonNullable<VolumeOverride['chapters']> = {};
+    for (const chapter of volume.chapters) {
+      const kinds: Record<string, PageKind> = {};
+      for (const page of chapter.pages) if (page.kind) kinds[page.index] = page.kind;
+      chapters[chapter.chapter] = {
+        title: chapter.title,
+        order: chapter.pages.map((page) => page.index),
+        excluded: chapter.pages.filter((page) => page.excluded).map((page) => page.index),
+        kinds,
+      };
+    }
+    volumes[volume.id] = {
+      title: volume.title,
+      dirs: volume.langDirs,
+      defaultDirection: volume.defaultDirection,
+      chapters,
+    };
+  }
+  return { volumes };
+}
+
 export async function buildProjectArchive(options: ExportProjectOptions = {}): Promise<{ blob: Blob; name: string }> {
   const meta = await readMeta();
   const library = await loadLibrary();
   if (!meta || !library) throw new Error('There is no project opened in this browser yet.');
-  const images = await allImageIndex();
-  const pageKeys = await allPageKeys();
+  const [stored, records, docs, desktop, preferred] = await Promise.all([
+    kvGet<StoredLibrary>(KEY_LIBRARY),
+    allImages(),
+    allPageDocs<PageDoc>(),
+    kvGet<Record<string, Uint8Array>>(KEY_DESKTOP_FILES),
+    kvGet<Lang[]>(KEY_LANG_ORDER),
+  ]);
+  assertSameWorkspace(meta, await kvGet<ProjectMeta>(KEY_PROJECT));
+  const source = stored?.manifest;
+  const images: ManifestImage[] = source?.inventory.images ?? records.map(
+    ({ volume, chapter, pageIndex, lang, name, size }) => ({ volume, chapter, pageIndex, lang, name, size }),
+  );
+  const byKey = new Map(records.map((record) => [record.key, record]));
   const name = options.name?.trim() || meta.projectName;
-  const storageMode = options.storageMode ?? (images.length ? 'packaged' : 'reference');
-  const entries: Record<string, Uint8Array> = {};
-
+  const storageMode = options.storageMode ?? (records.length ? 'packaged' : 'reference');
+  if (storageMode === 'packaged') {
+    const missing = images.filter((image) => !byKey.has(imageKey(image)));
+    if (missing.length) throw new MissingImagesError(missing.length);
+  }
+  const entries: Zippable = { ...desktop };
   const language: Record<string, Record<string, string>> = {};
   const inventoryVolumes: ManifestInventoryVolume[] = [];
   const inventoryImages: ManifestImage[] = [];
-
+  let pageCount = 0;
   for (const volume of library.volumes) {
+    const original = source?.inventory.volumes.find((entry) => entry.volume === volume.id);
     const langDirs = { ...(volume.langDirs as Record<string, string>) };
     for (const lang of volume.languages) {
       if (!langDirs[lang]) langDirs[lang] = lang;
     }
     language[volume.id] = langDirs;
     inventoryVolumes.push({
+      ...original,
       volume: volume.id,
       languages: volume.languages,
       langDirs,
-      chapters: volume.chapters.map((chapter) => ({
-        chapter: chapter.chapter,
-        pages: chapter.pages.reduce((max, page) => Math.max(max, page.index + 1), 0),
-        images: chapter.pages.length,
-      })),
+      chapters: volume.chapters.map((chapter) => {
+        pageCount += chapter.pages.length;
+        return {
+          ...original?.chapters?.find((entry) => entry.chapter === chapter.chapter),
+          chapter: chapter.chapter,
+          pages: chapter.pages.length,
+          images: chapter.pages.reduce((n, page) => n + Object.keys(page.filenames).length, 0),
+        };
+      }),
     });
-    for (const chapter of volume.chapters) {
-      for (const page of chapter.pages) {
-        for (const lang of volume.languages) {
-          const filename = page.filenames[lang];
-          if (!filename) continue;
-          const index = images.find(
-            (image) =>
-              image.volume === volume.id &&
-              image.chapter === chapter.chapter &&
-              image.pageIndex === page.index &&
-              image.lang === lang,
-          );
-          const image: ManifestImage = {
-            volume: volume.id,
-            chapter: chapter.chapter,
-            pageIndex: page.index,
-            lang,
-            name: filename,
-            sha1: '',
-            size: index?.size ?? 0,
-            path: `${volume.id}/${langDirs[lang] ?? lang}/${chapter.chapter}/${filename}`,
-          };
-          if (storageMode === 'packaged') {
-            const record = await getImage(`${volume.id}/${chapter.chapter}/${page.index}/${lang}`);
-            if (record) {
-              const asset = `assets/${volume.id}-${chapter.chapter}-${page.index}-${lang}.${extOf(filename)}`;
-              image.asset = asset;
-              entries[asset] = new Uint8Array(await record.blob.arrayBuffer());
-            }
-          }
-          inventoryImages.push(image);
-        }
-      }
-    }
   }
 
-  for (const key of pageKeys) {
-    const doc = await getPage<PageDoc>(key);
-    if (!doc) continue;
+  for (const [i, original] of images.entries()) {
+    const image = { ...original };
+    const record = byKey.get(imageKey(image));
+    if (record) image.size = record.size;
+    if (storageMode === 'packaged') {
+      // Numeric names are unique even when volume or chapter identifiers contain separators.
+      image.asset = `assets/${i}.${extOf(image.name)}`;
+      // JPEG, WebP and PNG are already compressed. Only deflate the project JSON.
+      entries[image.asset] = [new Uint8Array(await record!.blob.arrayBuffer()), { level: 0 }];
+    } else {
+      delete image.asset;
+      image.path = referencePath(image, language[image.volume]?.[image.lang]);
+    }
+    inventoryImages.push(image);
+    options.onProgress?.('images', i + 1, images.length);
+  }
+
+  for (const doc of docs) {
+    const key = pageKey(doc.volume, doc.chapter, doc.pageIndex);
     entries[`pages/${key}.json`] = strToU8(JSON.stringify(doc, null, 2));
   }
 
+  const config = stored?.config ?? legacyConfig(library);
+  if (preferred || !stored?.config) configData(config).langOrder = library.langOrder;
+  entries['config/library.json'] = strToU8(JSON.stringify(config, null, 2));
   const manifest: ProjectManifest = {
+    ...source,
     schemaVersion: CURRENT_SCHEMA_VERSION.mnproj,
     appVersion: '0.1.0-online',
-    createdAt: new Date().toISOString(),
+    createdAt: source?.createdAt ?? new Date().toISOString(),
     updatedAt: new Date().toISOString(),
     storageMode,
     name,
-    language: { volumes: language, resolved: language },
-    inventory: { volumes: inventoryVolumes, images: inventoryImages, pageCount: pageKeys.length },
+    language: { ...source?.language, volumes: source?.language?.volumes ?? language, resolved: language },
+    inventory: { ...source?.inventory, volumes: inventoryVolumes, images: inventoryImages, pageCount },
+    notes: {
+      ...source?.notes,
+      pages: docs.length,
+      noteCount: docs.reduce((n, doc) => n + doc.notes.length, 0),
+      annotationCount: docs.reduce((n, doc) => n + (doc.annotations?.length ?? 0), 0),
+    },
   };
   entries['manifest.json'] = strToU8(JSON.stringify(manifest, null, 2));
 

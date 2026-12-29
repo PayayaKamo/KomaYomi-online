@@ -3,8 +3,10 @@ import type { ExportConfig, ExportTemplate, Lang, Library, PageDoc, PageEntry, P
 import { DEFAULT_EXPORT_CONFIG, langShort } from '../types';
 import { api } from '../api';
 import { applyGroupOrder, sortPanels } from '../lib/geometry';
-import { exportPng } from '../lib/pngExport';
+import { exportPng, panelCrop } from '../lib/pngExport';
 import { formatNumber, langLabel, useI18n } from '../i18n';
+import { ANNOTATION_PAGE_RECT } from '../../shared/annotations';
+import { AnnotationOverlay } from './AnnotationOverlay';
 import type { MessageKey } from '../i18n';
 import type { Selection } from '../hooks/usePage';
 
@@ -103,10 +105,16 @@ export function ExportDialog({
   const [pngBusy, setPngBusy] = useState<string | null>(null);
   const [pngMsg, setPngMsg] = useState<string | null>(null);
   const [pngIncludeAnn, setPngIncludeAnn] = useState(true);
+  const [aspects, setAspects] = useState<Record<string, number>>({});
 
   useEffect(() => {
-    if (!open || !sel) return;
+    if (!result) return;
+    return () => URL.revokeObjectURL(result.url);
+  }, [result]);
+
+  useEffect(() => {
     setResult(null);
+    if (!open || !sel) return;
     setError(null);
     setScope('page');
     setFormat('html');
@@ -153,10 +161,20 @@ export function ExportDialog({
     return v?.chapters.find((c) => c.chapter === sel?.chapter) ?? null;
   }, [library, sel]);
 
+  const chapterPages = useMemo(() => chapterInfo?.pages.filter((entry) => !entry.excluded) ?? [], [chapterInfo]);
   if (!open || !cfg || !sel) return null;
+
+  const scopePages = scope === 'chapter' ? chapterPages : page ? [page] : [];
+  const available = new Set(scopePages.flatMap((entry) => Object.keys(entry.files)));
+  const choices = [...new Set([...cfg.languages, ...allLangs, ...available])].filter((lang) => available.has(lang));
+  const selected = choices.filter((lang) => cfg.languages.includes(lang));
+  const onPage = selected.filter((lang) => page?.files[lang]);
+  const primary = onPage[0];
+  const needsLanguage = available.size > 0 && !selected.length;
 
   const patch = (p: Partial<ExportConfig>) => {
     const next = { ...cfg, ...p };
+    setResult(null);
     setCfg(next);
     try {
       localStorage.setItem(LAYOUT_KEY, JSON.stringify(layoutOf(next)));
@@ -171,6 +189,7 @@ export function ExportDialog({
     try {
       const payload: ExportConfig = {
         ...cfg,
+        languages: selected,
         pageIndices: scope === 'page' ? [sel.pageIndex] : [],
         print: format === 'pdf',
       };
@@ -187,7 +206,7 @@ export function ExportDialog({
   const pngBase = page ? `${safeName(sel.volume)}-${safeName(sel.chapter)}-P${sel.pageIndex + 1}` : 'page';
 
   const runPng = async (mode: 'page' | 'panel' | 'collage') => {
-    if (!page) return;
+    if (!page || !primary) return;
     const label =
       mode === 'page'
         ? t('export.pngPageLabel')
@@ -197,12 +216,13 @@ export function ExportDialog({
     setPngBusy(mode);
     setPngMsg(null);
     try {
-      const fileLang = cfg.languages.find((l) => page.files[l]) ?? 'ja';
+      const crop = mode !== 'page' && panel;
       await exportPng({
         page,
-        lang: fileLang,
-        langs: cfg.languages,
-        rect: mode === 'collage' ? (panel?.rect ?? null) : mode === 'panel' ? (panel?.rect ?? null) : null,
+        lang: primary,
+        langs: onPage,
+        rect: crop ? crop.rect : null,
+        crops: crop ? Object.fromEntries(onPage.map((lang) => [lang, panelCrop(crop, lang, doc)])) : undefined,
         mode,
         filenameBase: `${pngBase}-${label}`,
         annotations: doc?.annotations ?? [],
@@ -269,26 +289,53 @@ export function ExportDialog({
     }
   };
 
-  const previewUrl = page?.files[cfg.languages.find((l) => page?.files[l]) ?? 'ja'] ?? '';
   const ordered = doc ? applyGroupOrder(sortPanels(doc.panels, doc.readingDirection), doc.groups) : [];
-  const pageNotes = doc?.notes.filter((n) => n.scope === 'page') ?? [];
+  const previewNotes = cfg.includeNotes ? doc?.notes.filter((note) =>
+    !cfg.noteFilterTags.length || note.tags?.some((tag) => cfg.noteFilterTags.includes(tag)),
+  ) ?? [] : [];
+  const pageNotes = previewNotes.filter((n) => n.scope === 'page');
+
+  const renderMarks = (lang: Lang, rect = ANNOTATION_PAGE_RECT) =>
+    cfg.includeAnnotations !== false && doc?.annotationsVisible !== false && doc?.annotations?.length ? (
+      <div className="ann-crop-layer">
+        <AnnotationOverlay lang={lang} rect={rect} panels={doc.panels} annotations={doc.annotations} />
+      </div>
+    ) : null;
+
+  const renderFullPage = (lang: Lang) => (
+    <div className="pv-page" key={lang} style={{ position: 'relative' }}>
+      <img src={page?.files[lang]} alt={langLabel(lang)} />
+      {renderMarks(lang)}
+      {cfg.showPanelBoxes && ordered.map(({ id, rect, number }, i) => (
+        <div key={id} style={{
+          position: 'absolute', border: '1px solid #b0492f', left: `${rect.x * 100}%`,
+          top: `${rect.y * 100}%`, width: `${rect.w * 100}%`, height: `${rect.h * 100}%`,
+        }}>
+          <b style={{ verticalAlign: 'top', color: 'white', background: '#b0492f', fontSize: 9, padding: '0 2px' }}>
+            {number ?? i + 1}
+          </b>
+        </div>
+      ))}
+    </div>
+  );
 
   const renderCrop = (p: Panel, lang: Lang) => {
     const url = page?.files[lang];
     if (!url) return null;
-    const off = doc?.offsets[lang];
-    const scale = off?.scale && off.scale > 0 ? off.scale : 1;
-    const w = p.rect.w / scale;
-    const h = p.rect.h / scale;
-    const x = p.rect.x + (off?.x ?? 0) * p.rect.w + (p.rect.w - w) / 2;
-    const y = p.rect.y + (off?.y ?? 0) * p.rect.h + (p.rect.h - h) / 2;
+    const { x, y, w, h } = panelCrop(p, lang, doc);
     return (
-      <div className="pv-crop" key={lang} style={{ aspectRatio: `${w}/${h}` }}>
+      <div className="pv-crop" key={lang} style={{ aspectRatio: (w / h) * (aspects[url] ?? 1) }}>
         <img
           src={url}
-          alt=""
+          alt={langLabel(lang)}
+          onLoad={(e) => {
+            const image = e.currentTarget;
+            const aspect = image.naturalWidth / image.naturalHeight;
+            setAspects((prev) => prev[url] === aspect ? prev : { ...prev, [url]: aspect });
+          }}
           style={{ width: `${100 / w}%`, height: `${100 / h}%`, left: `${-(x / w) * 100}%`, top: `${-(y / h) * 100}%` }}
         />
+        {renderMarks(lang, { x, y, w, h })}
       </div>
     );
   };
@@ -392,7 +439,7 @@ export function ExportDialog({
                   {t('export.currentPage')}
                 </button>
                 <button type="button" className={scope === 'chapter' ? 'on' : ''} onClick={() => setScope('chapter')}>
-                  {t('export.wholeChapter', { count: formatNumber(chapterInfo?.pages.length ?? 0) })}
+                  {t('export.wholeChapter', { count: formatNumber(chapterPages.length) })}
                 </button>
               </div>
             </section>
@@ -413,15 +460,12 @@ export function ExportDialog({
             <section>
               <h3>{t('export.languageSection')}</h3>
               <div className="lang-chips">
-                {[
-                  ...cfg.languages,
-                  ...allLangs.filter((l) => !cfg.languages.includes(l)),
-                  ...Object.keys(page?.files ?? {}).filter((l) => !cfg.languages.includes(l) && !allLangs.includes(l)),
-                ].map((l) => (
+                {choices.map((l) => (
                   <button
                     type="button"
                     key={l}
                     className={`lang-chip ${cfg.languages.includes(l) ? 'on' : ''}`}
+                    aria-pressed={cfg.languages.includes(l)}
                     onClick={() =>
                       patch({
                         // Keep the user's order; newly enabled languages go last.
@@ -430,38 +474,39 @@ export function ExportDialog({
                           : [...cfg.languages, l],
                       })
                     }
-                    disabled={cfg.languages.length === 1 && cfg.languages.includes(l)}
+                    disabled={selected.length === 1 && selected.includes(l)}
                   >
                     {langShort(l)} {langLabel(l)}
                   </button>
                 ))}
               </div>
+              <p className="hint">{t(!choices.length ? 'export.noImage' : needsLanguage ? 'export.pickLanguage' : 'export.languageHint')}</p>
             </section>
 
             <section>
               <h3>{t('export.imageMode')}</h3>
               <p className="hint">{t('export.embedHintSingle')}</p>
-              <label className="tb-check">
+              {cfg.template !== 'compare-wide' && <label className="tb-check">
                 <input
                   type="checkbox"
                   checked={cfg.showPanelBoxes}
                   onChange={(e) => patch({ showPanelBoxes: e.target.checked })}
                 />
                 {t('export.showPanelBoxes')}
-              </label>
+              </label>}
             </section>
 
             <section>
               <h3>{t('export.pngSection')}</h3>
               <div className="png-row">
-                <button type="button" className="btn tiny" onClick={() => runPng('page')} disabled={!page || !!pngBusy}>
+                <button type="button" className="btn tiny" onClick={() => runPng('page')} disabled={!primary || !!pngBusy}>
                   {pngBusy === 'page' ? t('export.generating') : t('export.pngPageLabel')}
                 </button>
                 <button
                   type="button"
                   className="btn tiny"
                   onClick={() => runPng('panel')}
-                  disabled={!page || !panel || !!pngBusy}
+                  disabled={!primary || !panel || !!pngBusy}
                   title={panel ? '' : t('export.panelFirstHint')}
                 >
                   {pngBusy === 'panel' ? t('export.generating') : t('export.pngPanelLabel')}
@@ -470,7 +515,7 @@ export function ExportDialog({
                   type="button"
                   className="btn tiny"
                   onClick={() => runPng('collage')}
-                  disabled={!page || !!pngBusy}
+                  disabled={!primary || !!pngBusy}
                 >
                   {pngBusy === 'collage' ? t('export.generating') : t('export.pngCollageLabel')}
                 </button>
@@ -484,7 +529,7 @@ export function ExportDialog({
                 />
                 {t('export.pngIncludeAnnotations', { count: formatNumber(doc?.annotations?.length ?? 0) })}
               </label>
-              <p className="hint">{t('export.pngHint')}</p>
+              <p className="hint">{primary ? t('export.pngHint') : t('png.noImages')}</p>
               {pngMsg && <div className="tpl-msg">{pngMsg}</div>}
             </section>
 
@@ -503,7 +548,7 @@ export function ExportDialog({
 
             <section>
               <h3>{t('export.layoutSection')}</h3>
-              <label className="slider-row">
+              {cfg.template === 'two-column' && <label className="slider-row">
                 <span>{t('export.imageWidth')}</span>
                 <input
                   type="range"
@@ -513,7 +558,7 @@ export function ExportDialog({
                   onChange={(e) => patch({ pageWidthRatio: Number(e.target.value) })}
                 />
                 <em>{cfg.pageWidthRatio}%</em>
-              </label>
+              </label>}
               <label className="slider-row">
                 <span>{t('export.columnGap')}</span>
                 <input
@@ -588,16 +633,37 @@ export function ExportDialog({
             <div className="export-preview" ref={previewRef}>
               <div className="pv-title">{cfg.title}</div>
               {cfg.template === 'compare-wide' ? (
-                <div className="pv-compare">
-                  {ordered.slice(0, 3).map((p, i) => (
+                <div className="pv-compare" style={{
+                  display: 'grid',
+                  gridTemplateColumns: `repeat(${cfg.columns}, minmax(0,1fr))`,
+                  gap: cfg.columnGap / 2,
+                  fontSize: 10.5 * cfg.fontScale,
+                  overflowWrap: 'anywhere',
+                }}>
+                  {pageNotes.length > 0 && (
+                    <div className="pv-note-group" style={{ gridColumn: '1/-1' }}>
+                      <h4>{t('export.pageNotes')}</h4>
+                      {pageNotes.map((note) => <p key={note.id}>{note.text}</p>)}
+                    </div>
+                  )}
+                  {ordered.slice(0, Math.max(3, cfg.columns)).map((p, i) => (
                     <div className="pv-row" key={p.id}>
-                      <span>{t('format.panel', { number: formatNumber(i + 1) })}</span>
-                      <div className="pv-crops" style={{ gridTemplateColumns: `repeat(${cfg.languages.length},1fr)` }}>
-                        {cfg.languages.map((l) => renderCrop(p, l))}
+                      <span>{t('format.panel', { number: formatNumber(p.number ?? i + 1) })}</span>
+                      <div className="pv-crops" style={{ gridTemplateColumns: `repeat(${onPage.length || 1},1fr)` }}>
+                        {onPage.map((l) => renderCrop(p, l))}
+                        {!onPage.length && <div className="pv-empty">{t('export.noImage')}</div>}
                       </div>
+                      {previewNotes.filter((note) => note.panelId === p.id).map((note) => (
+                        <div className="pv-note-group" key={note.id}><p>{note.text}</p></div>
+                      ))}
                     </div>
                   ))}
-                  {!ordered.length && <div className="pv-empty">{t('export.previewEmptyPanels')}</div>}
+                  {!ordered.length && (
+                    <div className="pv-crops" style={{ gridColumn: '1/-1', gridAutoFlow: 'column', gridAutoColumns: '1fr' }}>
+                      {onPage.map(renderFullPage)}
+                      {!onPage.length && <div className="pv-empty">{t('export.noImage')}</div>}
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div
@@ -608,10 +674,8 @@ export function ExportDialog({
                       : { gap: `${cfg.columnGap / 2}px` }
                   }
                 >
-                  <div className="pv-page">
-                    {previewUrl ? <img src={previewUrl} alt="" /> : <span>{t('export.noImage')}</span>}
-                  </div>
-                  <div className="pv-notes">
+                  {primary ? renderFullPage(primary) : <div className="pv-page"><span>{t('export.noImage')}</span></div>}
+                  <div className="pv-notes" style={{ fontSize: 10.5 * cfg.fontScale }}>
                     {pageNotes.length > 0 && (
                       <div className="pv-note-group">
                         <h4>{t('export.pageNotes')}</h4>
@@ -621,18 +685,18 @@ export function ExportDialog({
                       </div>
                     )}
                     {ordered.slice(0, 4).map((p, i) => {
-                      const notes = doc?.notes.filter((n) => n.panelId === p.id) ?? [];
+                      const notes = previewNotes.filter((n) => n.panelId === p.id);
                       if (!notes.length) return null;
                       return (
                         <div className="pv-note-group" key={p.id}>
-                          <h4>{t('format.panel', { number: formatNumber(i + 1) })}</h4>
+                          <h4>{t('format.panel', { number: formatNumber(p.number ?? i + 1) })}</h4>
                           {notes.map((n) => (
                             <p key={n.id}>{n.text}</p>
                           ))}
                         </div>
                       );
                     })}
-                    {!pageNotes.length && !doc?.notes.some((n) => n.scope === 'panel') && (
+                    {!previewNotes.length && (
                       <div className="pv-empty">{t('export.previewEmptyNotes')}</div>
                     )}
                   </div>
@@ -684,7 +748,7 @@ export function ExportDialog({
             <button type="button" className="btn" onClick={onClose}>
               {t('common.close')}
             </button>
-            <button type="button" className="btn primary" onClick={generate} disabled={busy}>
+            <button type="button" className="btn primary" onClick={generate} disabled={busy || needsLanguage}>
               {busy
                 ? t('export.generating')
                 : format === 'pdf'

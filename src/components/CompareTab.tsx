@@ -3,6 +3,7 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import type { AlignMode, AlignOffset, AlignPreset, Lang, Note, NoteTypeDef, PageDoc, PageEntry, Panel } from '../types';
 import { DEFAULT_NOTE_TYPE, DEFAULT_OFFSET, DEFAULT_LANGUAGES, langShort } from '../types';
 import { noteTypeColor } from '../../shared/noteTypes';
+import { annotationMatchesLang, annotationsForLang } from '../../shared/annotations';
 import { markdownExcerpt, renderMarkdown } from '../../shared/markdown';
 import { applyGroupOrder, sortPanels } from '../lib/geometry';
 import { api } from '../api';
@@ -16,6 +17,7 @@ import { ANNOTATION_COLORS, ANNOTATION_TOOL_ORDER, ANNOTATION_TOOLS, AnnotationL
 import type { AnnotationTool } from './AnnotationLayer';
 import { CropLayer } from './CropLayer';
 import { PanelDetail } from './PanelDetail';
+import { LanguageTabs, useLanguagePanes } from './LanguageTabs';
 import { useAnnSurface } from '../lib/annotationSurface';
 
 type Props = {
@@ -23,9 +25,12 @@ type Props = {
   page: PageEntry;
   mutate: (fn: (doc: PageDoc) => PageDoc, opts?: { history?: boolean; source?: HistorySource }) => void;
   reload: () => void;
+  onBeforeApply: () => Promise<boolean>;
   selected: string[];
   setSelected: (ids: string[]) => void;
   langs: Lang[];
+  preferredLang?: Lang;
+  onFocusLang: (lang: Lang) => void;
   setLangs: (langs: Lang[]) => void;
   /** Library language order discovered from the scanned volumes. */
   allLangs: Lang[];
@@ -191,9 +196,12 @@ export function CompareTab({
   page,
   mutate,
   reload,
+  onBeforeApply,
   selected,
   setSelected,
   langs,
+  preferredLang,
+  onFocusLang,
   setLangs,
   allLangs,
   overlay,
@@ -218,7 +226,9 @@ export function CompareTab({
     () => applyGroupOrder(sortPanels(doc.panels, doc.readingDirection), doc.groups),
     [doc.panels, doc.readingDirection, doc.groups],
   );
-  const mode: AlignMode = doc.alignMode ?? 'page';
+  // A saved alignment belongs to this page. Simply browsing it must never stage an edit.
+  const [scopePref, setScopePref] = useState<DragScope>(loadDragScope);
+  const mode: AlignMode = doc.alignMode ?? scopePref;
   const alignModeLabel = (m: AlignMode) => t(ALIGN_MODE_KEY[m]);
   const isPanelMode = mode === 'panel' || mode === 'anchors';
   const [dragLang, setDragLang] = useState<Lang>(langs[0] ?? 'ja');
@@ -255,8 +265,6 @@ export function CompareTab({
   const langStartX = useRef(0);
   const suppressChipClick = useRef(false);
   const langChipRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  // Default scope is remembered across sessions; the current page still follows doc.alignMode
-  const [scopePref, setScopePref] = useState<DragScope>(loadDragScope);
   const [activeDrag, setActiveDrag] = useState<{ panelId: string; lang: Lang; scope: DragScope } | null>(null);
   const movedRef = useRef(false);
   const dragRef = useRef<{
@@ -295,6 +303,8 @@ export function CompareTab({
   const [annScope, setAnnScope] = useState<'page' | 'panel'>('page');
   /** Lane that receives new marks in side-by-side mode; highlighted in the grid. */
   const [annLang, setAnnLang] = useState<Lang>(langs[0] ?? 'ja');
+  const [annShared, setAnnShared] = useState(false);
+  const annotationLang = overlay ? dragLang : annLang;
   const [moreOpen, setMoreOpen] = useState(false);
 
   const annSurface = useAnnSurface();
@@ -303,13 +313,17 @@ export function CompareTab({
   const annotations = doc.annotations ?? [];
   const annotationsVisible = annAllowed && doc.annotationsVisible !== false && annOn;
   /** Authoring switches off in viewer mode; existing marks stay visible. */
-  const annEditable = annAllowed && !readOnly;
+  const annEditable = annAllowed && !readOnly && doc.annotationsVisible !== false;
+  const laneAnnotations = annotationsForLang(annotations, annotationLang);
   useEffect(() => {
-    if (!annAllowed) {
+    if (!annEditable) {
       setAnnTool('select');
       setAnnSelected(null);
     }
-  }, [annAllowed]);
+  }, [annEditable]);
+  useEffect(() => {
+    setAnnSelected(null);
+  }, [annotationLang, doc.volume, doc.chapter, doc.pageIndex]);
   const applyAnnotations = (
     updater: (list: NonNullable<PageDoc['annotations']>) => NonNullable<PageDoc['annotations']>,
   ) => {
@@ -322,9 +336,10 @@ export function CompareTab({
     setAnnSelected(null);
   };
   const clearAnnotations = () => {
-    if (!annotations.length) return;
-    if (!window.confirm(t('ann.clearConfirm', { count: formatNumber(annotations.length) }))) return;
-    applyAnnotations(() => []);
+    if (!laneAnnotations.length) return;
+    const count = formatNumber(laneAnnotations.length);
+    if (!window.confirm(t('ann.clearLaneConfirm', { count, lang: langShort(annotationLang) }))) return;
+    applyAnnotations((list) => list.filter((a) => !annotationMatchesLang(a, annotationLang)));
     setAnnSelected(null);
   };
 
@@ -338,38 +353,18 @@ export function CompareTab({
     }
   }, [scopePref]);
 
-  // Reuse the last chosen scope when opening a new page (special modes such as anchors/grid are not overridden)
-  useEffect(() => {
-    if (mode === 'anchors' || mode === 'grid') return;
-    if (mode !== scopePref) mutate((d) => ({ ...d, alignMode: scopePref }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc.volume, doc.chapter, doc.pageIndex]);
-
-  const availableLangs = useMemo(() => {
-    const pageLangs = Object.keys(page.files);
-    const ordered = allLangs.filter((l) => pageLangs.includes(l));
-    return [...ordered, ...pageLangs.filter((l) => !ordered.includes(l))];
-  }, [page, allLangs]);
-  /**
-   * Columns shown for this page. A language missing from the current page is hidden for
-   * this page only: the persisted order is user-owned and must never be rewritten by
-   * simply browsing to a page that lacks one language.
-   */
-  const activeLangs = useMemo(() => {
-    const kept = langs.filter((l) => availableLangs.includes(l));
-    if (kept.length) return kept;
-    return availableLangs.length ? availableLangs : langs;
-  }, [langs, availableLangs]);
-  const baseLang = useMemo(() => activeLangs[0] ?? 'ja', [activeLangs]);
+  const panes = useLanguagePanes(page, allLangs, langs, preferredLang);
+  const { activeLangs, availableLangs, paneLangs, layout } = panes;
+  const hasLanguageTabs = !overlay && activeLangs.length > paneLangs.length;
+  const imageLangs = useMemo(() => activeLangs.filter((l) => Boolean(page.files[l])), [activeLangs, page.files]);
+  const baseLang = imageLangs[0] ?? activeLangs[0] ?? 'ja';
 
   useEffect(() => {
-    if (!activeLangs.includes(annLang)) setAnnLang(activeLangs[0] ?? 'ja');
-  }, [activeLangs, annLang]);
-
-  useEffect(() => {
-    if (!activeLangs.includes(dragLang)) setDragLang(activeLangs[0] ?? 'ja');
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeLangs.join(','), dragLang]);
+    if (!paneLangs.includes(annLang) || !imageLangs.includes(annLang)) {
+      setAnnLang(paneLangs.find((lang) => page.files[lang]) ?? paneLangs[0] ?? baseLang);
+    }
+    if (!imageLangs.includes(dragLang)) setDragLang(baseLang);
+  }, [imageLangs, paneLangs, page.files, baseLang, annLang, dragLang]);
 
   // Masking is a reading preference: remembered across sessions; paging only clears temporary reveals, not the switches
   useEffect(() => {
@@ -416,7 +411,6 @@ export function CompareTab({
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // When the page or languages change, missing languages are hidden for this page only (see activeLangs); persisted config is untouched
   const loadPresets = () => {
     api
       .alignPresets()
@@ -565,7 +559,7 @@ export function CompareTab({
   // attach it in the window capture phase so scroll containers or inner elements cannot consume the event first (causing zoom + scroll).
   const wheelRef = useRef<(e: WheelEvent) => void>(() => {});
   wheelRef.current = (e: WheelEvent) => {
-    if (!e.deltaY) return;
+    if (readOnly || detailPanel || !e.deltaY || document.querySelector('.modal-backdrop')) return;
     const paneEl = paneAtPoint(e.clientX, e.clientY);
     if (!paneEl) return;
     const lang = paneEl.dataset.lang as Lang | undefined;
@@ -781,9 +775,9 @@ export function CompareTab({
     if (!presetId) return;
     setPresetBusy(true);
     try {
+      if (!(await onBeforeApply())) return;
       await api.applyAlignPreset(presetId, doc.volume, doc.chapter, target === 'page' ? [page.index] : undefined);
-      if (target === 'page') reload();
-      else reload();
+      reload();
     } catch {
       /* Keep the current state */
     } finally {
@@ -813,7 +807,8 @@ export function CompareTab({
 
   /** Touch-friendly zoom without a wheel: two buttons on the pane badge. */
   const nudgeZoom = (lang: Lang, panel: Panel, factor: number) => {
-    const current = offsetsOf(lang, panel);
+    // Update one scope. The other offset is already applied when the pane renders.
+    const current = offsetOf(lang, panel);
     const next = clamp(+(current.scale * factor).toFixed(3), 0.5, 3);
     setOffset(lang, panel, { ...current, scale: next }, scopeOfMode);
   };
@@ -848,7 +843,7 @@ export function CompareTab({
             ? 'scope-target'
             : ''
         }`}
-        style={{ aspectRatio: aspect }}
+        style={{ aspectRatio: aspect, ...(readOnly && { cursor: 'default', touchAction: 'pan-y' }) }}
         data-lang={lang}
         data-panel-id={panel.id}
         data-has-image="1"
@@ -860,12 +855,12 @@ export function CompareTab({
         }}
       >
         <CropLayer url={url} rect={panel.rect} offset={off} opacity={1} blend={false} />
-        {/* Only the highlighted lane edits; other lanes mirror the same marks read-only. */}
+        {/* Drawing can start on any lane. Selection handles belong to the active lane. */}
         <div
           className="ann-crop-layer"
           style={{ transform: `translate(${off.x * 100}%, ${off.y * 100}%) scale(${off.scale})` }}
         >
-          {annEditable && annOn && lang === annLang ? (
+          {annEditable && annOn && (lang === annLang || annTool !== 'select') ? (
             <AnnotationLayer
               annotations={annotations}
               visible={annotationsVisible}
@@ -874,11 +869,12 @@ export function CompareTab({
               width={0.0035}
               activePanel={annScope === 'panel' ? panel : null}
               panels={doc.panels}
-              selectedId={annSelected}
+              selectedId={lang === annLang ? annSelected : null}
               onSelect={setAnnSelected}
               onChange={applyAnnotations}
               viewport={panel.rect}
               lang={lang}
+              shareLangs={annShared}
             />
           ) : (
             <AnnotationOverlay
@@ -915,7 +911,7 @@ export function CompareTab({
           </div>
         )}
         <span className="lang-tag">{langShort(lang)}</span>
-        <span className="pane-offset">
+        {!readOnly && <span className="pane-offset">
           Δ{Math.round(off.x * 100)},{Math.round(off.y * 100)} ×{off.scale.toFixed(2)}
           <button
             type="button"
@@ -941,8 +937,8 @@ export function CompareTab({
           >
             ⟲
           </button>
-        </span>
-        {pendingAnchor && pendingAnchor.panelId === panel.id && pendingAnchor.lang === lang && (
+        </span>}
+        {!readOnly && pendingAnchor && pendingAnchor.panelId === panel.id && pendingAnchor.lang === lang && (
           <span
             className="anchor-dot"
             style={{ left: `${pendingAnchor.x * 100}%`, top: `${pendingAnchor.y * 100}%` }}
@@ -953,14 +949,14 @@ export function CompareTab({
   };
 
   const renderOverlayPane = (panel: Panel) => {
-    const first = activeLangs[0];
+    const first = imageLangs[0];
     const aspect = first ? paneAspect(first, panel) : 0.72;
     return (
       <div
         className={`lang-pane overlay ${
           activeDrag?.panelId === panel.id && activeDrag.scope === 'panel' ? 'scope-target' : ''
         }`}
-        style={{ aspectRatio: aspect }}
+        style={{ aspectRatio: aspect, ...(readOnly && { cursor: 'default', touchAction: 'pan-y' }) }}
         data-lang={dragLang}
         data-panel-id={panel.id}
         data-has-image="1"
@@ -969,7 +965,7 @@ export function CompareTab({
           startPan(e, dragLang, panel);
         }}
       >
-        {activeLangs.map((lang) => {
+        {imageLangs.map((lang) => {
           const url = page.files[lang];
           if (!url) return null;
           if (isHidden(panel.id, lang)) return null;
@@ -979,7 +975,7 @@ export function CompareTab({
               url={url}
               rect={panel.rect}
               offset={offsetsOf(lang, panel)}
-              opacity={opacities[lang] ?? (lang === activeLangs[0] ? 1 : 0.5)}
+              opacity={opacities[lang] ?? (lang === first ? 1 : 0.5)}
               blend={blend}
             />
           );
@@ -1007,6 +1003,7 @@ export function CompareTab({
               onChange={applyAnnotations}
               viewport={panel.rect}
               lang={dragLang}
+              shareLangs={annShared}
             />
           ) : (
             <AnnotationOverlay
@@ -1018,7 +1015,7 @@ export function CompareTab({
             />
           )}
         </div>
-        {activeLangs.some((l) => isHidden(panel.id, l)) && (
+        {imageLangs.some((l) => isHidden(panel.id, l)) && (
           <div
             className={`lang-mask ${maskPrefs.style}`}
             title={t('compare.someMaskedTitle')}
@@ -1027,7 +1024,7 @@ export function CompareTab({
               e.stopPropagation();
               setRevealed((r) => {
                 const next = { ...r };
-                for (const l of activeLangs) if (maskOn(l)) next[revealKey(panel.id, l)] = true;
+                for (const l of imageLangs) if (maskOn(l)) next[revealKey(panel.id, l)] = true;
                 return next;
               });
             }}
@@ -1040,7 +1037,7 @@ export function CompareTab({
         )}
         <span className="lang-tag">
           {t('compare.overlayTag', {
-            langs: activeLangs.map((l) => langShort(l)).join(' + '),
+            langs: imageLangs.map((l) => langShort(l)).join(' + '),
             lang: langShort(dragLang),
           })}
         </span>
@@ -1048,19 +1045,10 @@ export function CompareTab({
     );
   };
 
-  if (!doc.panels.length) {
-    return (
-      <div className="compare-empty">
-        <p>{t('compare.emptyPanels')}</p>
-        <p className="muted">{t('compare.emptyHint')}</p>
-      </div>
-    );
-  }
-
   return (
-    <div className="compare-tab">
+    <div className={`compare-tab layout-${layout.mode}`}>
       <div className={`stage-toolbar ${moreOpen ? 'tb-more-open' : ''}`}>
-        <div className="tb-group">
+        <div className={`tb-group ${hasLanguageTabs ? 'tb-collapsible' : ''}`}>
           <span className="tb-label">{t('compare.language')}</span>
           <div className="lang-chips">
             {langBar.map((l, barIndex) => {
@@ -1218,7 +1206,7 @@ export function CompareTab({
               </label>
               <span className="muted tiny">{t('compare.alignTarget')}</span>
               <div className="lang-chips">
-                {activeLangs.map((l) => (
+                {imageLangs.map((l) => (
                   <button
                     type="button"
                     key={l}
@@ -1248,7 +1236,7 @@ export function CompareTab({
               </option>
             ))}
           </select>
-          {mode === 'grid' && (
+          {mode === 'grid' && !readOnly && (
             <select
               className="tb-select"
               value={doc.gridStep ?? 1}
@@ -1303,7 +1291,7 @@ export function CompareTab({
           </span>
         </div>
 
-        {annEditable && (
+        {annAllowed && doc.annotationsVisible !== false && imageLangs.length > 0 && (
           <div className="tb-group ann-group">
             <button
               type="button"
@@ -1320,7 +1308,7 @@ export function CompareTab({
             >
               {t('ann.layer')}
             </button>
-            {annOn && (
+            {annOn && annEditable && (
               <>
                 <div className="ann-tools">
                   {ANNOTATION_TOOL_ORDER.map((item) => (
@@ -1383,6 +1371,15 @@ export function CompareTab({
                 </div>
                 <button
                   type="button"
+                  className={`btn tiny ${annShared ? 'on' : ''}`}
+                  aria-pressed={annShared}
+                  title={t('ann.allLangsHint')}
+                  onClick={() => setAnnShared((shared) => !shared)}
+                >
+                  {t('ann.allLangs')}
+                </button>
+                <button
+                  type="button"
                   className="btn icon tiny"
                   onClick={deleteAnnotation}
                   disabled={!annSelected}
@@ -1395,9 +1392,9 @@ export function CompareTab({
                   type="button"
                   className="btn icon tiny"
                   onClick={clearAnnotations}
-                  disabled={!annotations.length}
-                  title={t('ann.clear')}
-                  aria-label={t('ann.clear')}
+                  disabled={!laneAnnotations.length}
+                  title={t('ann.clearLane')}
+                  aria-label={t('ann.clearLane')}
                 >
                   ⊗
                 </button>
@@ -1422,7 +1419,7 @@ export function CompareTab({
                   ↷
                 </button>
                 <span className="muted tiny ann-hint">
-                  {t('ann.laneHint', { lang: langShort(overlay ? dragLang : annLang) })}
+                  {annShared ? t('ann.allLangsHint') : t('ann.laneHint', { lang: langShort(annotationLang) })}
                 </span>
               </>
             )}
@@ -1449,7 +1446,7 @@ export function CompareTab({
           >
             {t('compare.nextPanel')}
           </button>
-          <button
+          {!readOnly && <button
             type="button"
             className="btn icon tiny"
             onClick={resetAll}
@@ -1457,7 +1454,7 @@ export function CompareTab({
             aria-label={t('compare.resetAll')}
           >
             ↺
-          </button>
+          </button>}
           <button
             type="button"
             className="btn tiny tb-more-btn"
@@ -1642,7 +1639,7 @@ export function CompareTab({
 
       {overlay && (
         <div className="opacity-bar">
-          {activeLangs.map((l) => (
+          {imageLangs.map((l) => (
             <label key={l}>
               <span>{langShort(l)}</span>
               <input
@@ -1650,13 +1647,18 @@ export function CompareTab({
                 min={0.1}
                 max={1}
                 step={0.05}
-                value={opacities[l] ?? (l === activeLangs[0] ? 1 : 0.5)}
+                value={opacities[l] ?? (l === baseLang ? 1 : 0.5)}
                 onChange={(e) => setOpacity(l, Number(e.target.value))}
               />
             </label>
           ))}
         </div>
       )}
+
+      {hasLanguageTabs && <LanguageTabs {...panes} onFocusLang={(lang) => {
+        onFocusLang(lang);
+        if (page.files[lang]) setAnnLang(lang);
+      }} />}
 
       <div className="compare-scroll">
         {ordered.map((panel, idx) => {
@@ -1688,14 +1690,14 @@ export function CompareTab({
                 )}
               </div>
 
-              {overlay ? (
+              {overlay && imageLangs.length > 0 ? (
                 <div className="lang-grid overlay">{renderOverlayPane(panel)}</div>
               ) : (
                 <div
-                  className={`lang-grid cols-${activeLangs.length}`}
-                  style={{ ['--cols' as string]: activeLangs.length }}
+                  className={`lang-grid cols-${paneLangs.length}`}
+                  style={{ ['--cols' as string]: paneLangs.length }}
                 >
-                  {activeLangs.map((l) => renderLangPane(l, panel))}
+                  {paneLangs.map((l) => renderLangPane(l, panel))}
                 </div>
               )}
 
@@ -1715,14 +1717,13 @@ export function CompareTab({
                     {notes.map((n) => {
                       const typeId = noteTypeOf(n);
                       const open = noteOpen[n.id] ?? false;
-                      const editing = noteEditId === n.id;
+                      const editing = !readOnly && noteEditId === n.id;
                       return (
                         <li
                           key={n.id}
                           className={`panel-note note-type-surface${open ? ' open' : ''}`}
                           style={{ '--type-color': noteTypeColor(typeId, activeLangs, noteTypes) } as CSSProperties}
                           onDoubleClick={(e) => {
-                            if (readOnly) return;
                             e.stopPropagation();
                             startNoteEdit(n);
                           }}

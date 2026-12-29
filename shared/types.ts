@@ -350,6 +350,8 @@ export type PageEntry = {
   missing?: Lang[];
   warnings: string[];
   annotated: boolean;
+  /** Derived from stored page documents for navigation across pages without panels. */
+  panelCount?: number;
   /** Hidden from the reading body and exports by the preprocessing wizard. */
   excluded?: boolean;
   /** Optional page role assigned by the preprocessing wizard. */
