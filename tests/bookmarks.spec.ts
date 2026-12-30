@@ -140,7 +140,9 @@ test('a cancelled bookmark jump keeps an unsubmitted note intact', async ({ page
   await page.keyboard.press(']');
   await expect(page).toHaveURL(/#\/V\/C\/1\/compare$/);
   const editor = page.getByPlaceholder(/Capture observations/);
-  await editor.pressSequentially('B is part of this note');
+  await editor.pressSequentially('B');
+  await expect(editor).toHaveValue('B');
+  await editor.pressSequentially(' is part of this note');
   await page.locator('.marks-trigger').click();
   await expect(page.locator('.marks-row')).toHaveCount(1);
   page.once('dialog', dialog => dialog.dismiss());

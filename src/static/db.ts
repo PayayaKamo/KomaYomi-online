@@ -30,6 +30,25 @@ export type ImageRecord = {
 
 export type ImageIndexEntry = Omit<ImageRecord, 'blob'>;
 
+// Some WebKit builds never finish an IndexedDB transaction containing a Blob,
+// or fail to read it back. Use the same representation for the demo cache.
+export const useBufferStorage = () => navigator.vendor === 'Apple Computer, Inc.';
+type StoredImage = ImageIndexEntry & { blob: Blob | ArrayBuffer };
+
+async function forStorage(records: ImageRecord[]): Promise<StoredImage[]> {
+  // Convert before starting the transaction so failure cannot clear an existing project.
+  // Other browsers can store the Blob directly without allocating another copy of each image.
+  if (!useBufferStorage()) return records;
+  const prepared: StoredImage[] = [];
+  for (const record of records) prepared.push({ ...record, blob: await record.blob.arrayBuffer() });
+  return prepared;
+}
+
+function restoreImage(record: StoredImage): ImageRecord {
+  const { blob } = record;
+  return { ...record, blob: blob instanceof Blob ? blob : new Blob([blob], { type: record.mime }) };
+}
+
 export type ProjectMeta = {
   /** Generated for each import. Older workspaces use their import timestamp. */
   workspaceId?: string;
@@ -167,28 +186,27 @@ export async function allPageDocs<T>(expected: ProjectMeta | null): Promise<T[]>
 }
 
 export async function putImage(record: ImageRecord): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction(STORE_IMAGES, 'readwrite');
-  tx.objectStore(STORE_IMAGES).put(record);
-  await done(tx);
+  return putImages([record]);
 }
 
 export async function putImages(records: ImageRecord[]): Promise<void> {
   if (!records.length) return;
+  const stored = await forStorage(records);
   const db = await openDb();
   const tx = db.transaction(STORE_IMAGES, 'readwrite');
   const store = tx.objectStore(STORE_IMAGES);
-  for (const record of records) store.put(record);
+  for (const record of stored) store.put(record);
   await done(tx);
 }
 
 /** The existing workspace must survive even a late quota error or a synchronous clone error. */
-export function replaceWorkspace(
+export async function replaceWorkspace(
   expected: ProjectMeta | null,
   values: Record<string, unknown>,
   pages: Map<string, unknown>,
   images: ImageRecord[],
 ): Promise<void> {
+  const stored = await forStorage(images);
   return writeWorkspace(expected, [STORE_PAGES, STORE_IMAGES], (tx) => {
     const kv = tx.objectStore(STORE_KV);
     const docs = tx.objectStore(STORE_PAGES);
@@ -198,34 +216,37 @@ export function replaceWorkspace(
     assets.clear();
     for (const [key, value] of Object.entries(values)) kv.put(value, key);
     for (const [key, doc] of pages) docs.put(doc, key);
-    for (const record of images) assets.add(record);
+    for (const record of stored) assets.add(record);
   });
 }
 
 /** Match against the same workspace that was open before reading and checking the files. */
-export function addWorkspaceImages(expected: ProjectMeta, records: ImageRecord[]): Promise<void> {
+export async function addWorkspaceImages(expected: ProjectMeta, records: ImageRecord[]): Promise<void> {
+  const stored = await forStorage(records);
   return writeWorkspace(expected, [STORE_IMAGES], (tx) => {
     const store = tx.objectStore(STORE_IMAGES);
-    for (const record of records) store.add(record);
+    for (const record of stored) store.add(record);
   });
 }
 
 export async function getImage(key: string): Promise<ImageRecord | undefined> {
   const db = await openDb();
-  return wrap(db.transaction(STORE_IMAGES, 'readonly').objectStore(STORE_IMAGES).get(key) as IDBRequest<
-    ImageRecord | undefined
+  const record = await wrap(db.transaction(STORE_IMAGES, 'readonly').objectStore(STORE_IMAGES).get(key) as IDBRequest<
+    StoredImage | undefined
   >);
+  return record && restoreImage(record);
 }
 
 export async function allImages(): Promise<ImageRecord[]> {
   const db = await openDb();
-  return wrap(db.transaction(STORE_IMAGES, 'readonly').objectStore(STORE_IMAGES).getAll() as IDBRequest<ImageRecord[]>);
+  const records = await wrap(db.transaction(STORE_IMAGES, 'readonly').objectStore(STORE_IMAGES).getAll() as IDBRequest<StoredImage[]>);
+  return records.map(restoreImage);
 }
 
 export async function allImageIndex(): Promise<ImageIndexEntry[]> {
   const db = await openDb();
   const records = await wrap(
-    db.transaction(STORE_IMAGES, 'readonly').objectStore(STORE_IMAGES).getAll() as IDBRequest<ImageRecord[]>,
+    db.transaction(STORE_IMAGES, 'readonly').objectStore(STORE_IMAGES).getAll() as IDBRequest<StoredImage[]>,
   );
   return records.map(({ blob: _blob, ...rest }) => rest);
 }

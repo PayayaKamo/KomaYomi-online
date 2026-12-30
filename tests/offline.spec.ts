@@ -129,6 +129,7 @@ test('production shell reopens local work offline and waits for a safe update', 
     await secondTab.goto(site.url + 'index.html#/V/C/1/compare');
     const draft = secondTab.getByPlaceholder(/Capture observations/);
     await draft.fill('Keep this unsubmitted note');
+    await expect(draft).toHaveValue('Keep this unsubmitted note');
 
     await deploy(dist, 'Second');
     const icon = join(dist, 'icon.svg');
@@ -140,6 +141,7 @@ test('production shell reopens local work offline and waits for a safe update', 
     await expect(reader.locator('.note-text')).toHaveText('Saved before going offline');
     await writeFile(icon, original);
     expect(await checkUpdate(reader)).toBe('installed');
+    await expect(draft).toHaveValue('Keep this unsubmitted note');
     const upgrade = secondTab.locator('.pwa-update').getByRole('button', { name: 'Reload' });
     await expect(upgrade).toBeDisabled();
     await reader.locator('.pwa-update').getByRole('button', { name: 'Reload' }).click();

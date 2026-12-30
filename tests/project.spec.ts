@@ -52,6 +52,10 @@ async function chooseProject(page: Page, buffer: Buffer) {
 async function download(page: Page) {
   const pending = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Download .mnproj' }).click();
+  // Browser download events can arrive before React clears the busy state.
+  // During a transfer Escape correctly leaves the dialog open.
+  await expect(page.getByRole('dialog').getByRole('status')).toContainText('Downloaded');
+  await expect(page.locator('.project-modal')).toHaveAttribute('aria-busy', 'false');
   return readFile(await (await pending).path());
 }
 
@@ -81,6 +85,7 @@ test('a reference project keeps paths, notes and config across download, relink,
   expect(strFromU8(archive['pages/Vol/Ch/1.json'])).toContain('Keep this note');
 
   await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
   page.on('dialog', (d) => d.accept());
   await chooseProject(page, reference);
   await expect(dialog.getByText(/1 missing image/)).toBeVisible();
@@ -104,6 +109,7 @@ test('a reference project keeps paths, notes and config across download, relink,
   expect(manifest.storageMode).toBe('packaged');
   expect(Buffer.from(files[manifest.inventory.images[0].asset])).toEqual(png);
   await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
   await expect(page.locator('.sidebar img[src^="blob:"]').first()).toHaveJSProperty('naturalWidth', 1);
   await expect(page.locator('.original-img').first()).toHaveJSProperty('naturalWidth', 1);
   await expect(page.locator('.note-text')).toHaveText('Keep this note');
@@ -136,6 +142,52 @@ test('relinking does not commit a draft and Save As respects the confirmation', 
   const saved = unzipSync(await download(page));
   expect(strFromU8(saved['pages/Vol/Ch/1.json'])).toContain('Confirm this note');
   await expect(page.locator('.save-state')).toHaveText('Saved');
+});
+
+test('buffer-backed images retain their MIME and bytes and failed preparation preserves the project', async ({ page }) => {
+  // Exercise WebKit's storage format on every engine, including after a reload in
+  // a browser that normally persists Blobs. The override only lives in this page.
+  await page.evaluate(() => Object.defineProperty(navigator, 'vendor', { value: 'Apple Computer, Inc.' }));
+  const dialog = await chooseProject(page, project(true));
+  await expect(dialog).toBeHidden();
+  const img = page.locator('.sidebar img[src^="blob:"]').first();
+  await expect(img).toHaveJSProperty('naturalWidth', 1);
+  const previous = await img.getAttribute('src');
+  const stored = await page.evaluate(async () => {
+    const db = await import(location.pathname + 'src/static/db.ts');
+    const [image] = await db.allImages();
+    const single = await db.getImage(image.key);
+    const database = await db.openDb();
+    const raw = await new Promise<{ blob: unknown }>((resolve, reject) => {
+      const request = database.transaction('images').objectStore('images').get(image.key);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    return {
+      buffer: raw.blob instanceof ArrayBuffer,
+      single: [single.blob.type, single.blob.size],
+      all: [image.blob.type, image.blob.size],
+    };
+  });
+  expect(stored).toEqual({ buffer: true, single: ['image/png', png.length], all: ['image/png', png.length] });
+  await page.evaluate(() => {
+    const original = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = function () {
+      if (this.type !== 'image/png') return original.call(this);
+      Blob.prototype.arrayBuffer = original;
+      return Promise.reject(new Error('Image preparation failed'));
+    };
+  });
+  page.once('dialog', d => d.accept());
+  await chooseProject(page, project(true));
+  await expect(dialog.getByRole('alert')).toContainText('Image preparation failed');
+  expect(await page.evaluate(async url => (await fetch(url!)).ok, previous)).toBe(true);
+  await page.reload();
+  await expect(img).toHaveJSProperty('naturalWidth', 1);
+  await page.keyboard.press('Control+Shift+s');
+  const files = unzipSync(await download(page));
+  const manifest = JSON.parse(strFromU8(files['manifest.json']));
+  expect(Buffer.from(files[manifest.inventory.images[0].asset])).toEqual(png);
 });
 
 test('aborting an import transaction leaves the old project usable before and after reload', async ({ page }) => {

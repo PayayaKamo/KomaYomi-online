@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ClipboardEvent, CSSProperties, DragEvent } from 'react';
 import type { Lang, Note, NoteImage, NoteSource, PageDoc, Panel } from '../types';
 import type { Library } from '../types';
@@ -609,13 +609,13 @@ export function NotesPanel({
   const [srcTitle, setSrcTitle] = useState('');
   const [srcText, setSrcText] = useState('');
   const hasDraft = Boolean(text.trim() || images.length || tags.length || tagInput || srcUrl || srcTitle || srcText);
-  useEffect(() => onDraftChange(hasDraft), [hasDraft, onDraftChange]);
+  useLayoutEffect(() => onDraftChange(hasDraft), [hasDraft, onDraftChange]);
 
   // Scratchpad
   const [scratch, setScratch] = useState<ScratchItem[]>(loadScratch);
   const [scratchDraft, setScratchDraft] = useState('');
   const hasScratchDraft = !!scratchDraft.trim();
-  useEffect(() => onScratchDraftChange(hasScratchDraft), [hasScratchDraft, onScratchDraftChange]);
+  useLayoutEffect(() => onScratchDraftChange(hasScratchDraft), [hasScratchDraft, onScratchDraftChange]);
   const [scratchOpen, setScratchOpen] = useState(false);
 
   // Copy context
@@ -645,7 +645,9 @@ export function NotesPanel({
   // avoids re-running this whenever an unrelated field of the page doc mutates.
   const currentPanelId = panel?.id ?? null;
   const currentPageKey = JSON.stringify([doc?.volume, doc?.chapter, doc?.pageIndex]);
-  useEffect(() => {
+  // Clear the previous target before the new editor can receive input. A passive
+  // effect can otherwise erase the first keystroke or a paste on a fast page turn.
+  useLayoutEffect(() => {
     setScope(panel ? 'panel' : 'page');
     setEditingId(null);
     setText('');

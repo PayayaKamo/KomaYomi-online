@@ -17,7 +17,17 @@ pnpm dev        # http://localhost:5173/KomaYomi-online/
 
 Other scripts: `pnpm build` (type-check + static build into `dist/`), `pnpm preview` (serve the production build).
 
-Run `pnpm test` for the Playwright browser tests. They use installed Google Chrome by default and start an isolated Vite server on port 5193. To use Playwright's Chromium, run `pnpm exec playwright install chromium` and set `PLAYWRIGHT_CHANNEL=chromium` before running the tests. The tests use small local projects and do not download the demo.
+Run `pnpm test` for the Playwright browser tests. They use installed Google Chrome by default and start a Vite server on port 5193. The tests use small local projects and do not download the demo.
+
+| Browser | Preparation | Environment for `pnpm test` |
+| --- | --- | --- |
+| Google Chrome | Install Chrome | Default |
+| Microsoft Edge | Install Edge | `PLAYWRIGHT_CHANNEL=msedge` |
+| Chromium | `pnpm exec playwright install chromium` | `PLAYWRIGHT_CHANNEL=chromium` |
+| Firefox | `pnpm exec playwright install firefox` | `PLAYWRIGHT_BROWSER=firefox` |
+| WebKit | `pnpm exec playwright install webkit` | `PLAYWRIGHT_BROWSER=webkit` |
+
+Set these variables in the current shell. WebKit exercises the browser engine used by Safari. Check native file pickers and downloads separately on Apple devices.
 
 Run `pnpm test tests/offline.spec.ts` to check offline reopening and upgrades. This test builds two production versions and serves them under the Pages subpath on a temporary local port.
 

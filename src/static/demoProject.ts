@@ -11,6 +11,8 @@
  * The identical file (same SHA-256 as the `demo-library-v1` asset) is served from the
  * desktop repository's raw URL, pinned to a commit so its content cannot drift.
  */
+import { useBufferStorage } from './db';
+
 export const DEMO_PROJECT_NAME = 'demo-project.mnproj';
 
 /** Archives imported before the demo moved to a release are reopened as-is. */
@@ -48,7 +50,7 @@ type CachedArchive = {
   bytes: number;
   sha256: string;
   savedAt: string;
-  blob: Blob;
+  blob: Blob | ArrayBuffer;
 };
 
 /**
@@ -97,15 +99,18 @@ async function readCachedArchive(): Promise<Blob | null> {
       request.onerror = () => reject(request.error);
     });
     if (!record || record.version !== DEMO_PROJECT_VERSION) return null;
-    if (!(record.blob instanceof Blob) || record.blob.size !== DEMO_PROJECT_BYTES) return null;
-    return record.blob;
+    const { blob } = record;
+    if (blob instanceof ArrayBuffer && blob.byteLength === DEMO_PROJECT_BYTES) {
+      return new Blob([blob], { type: 'application/zip' });
+    }
+    return blob instanceof Blob && blob.size === DEMO_PROJECT_BYTES ? blob : null;
   } catch {
     return null;
   }
 }
 
 /** Caching is an optimization: a full quota must not stop a verified archive from importing. */
-async function writeCachedArchive(blob: Blob): Promise<void> {
+async function writeCachedArchive(blob: Blob, verifiedBytes: ArrayBuffer): Promise<void> {
   try {
     const db = await openCacheDb();
     const record: CachedArchive = {
@@ -113,7 +118,8 @@ async function writeCachedArchive(blob: Blob): Promise<void> {
       bytes: blob.size,
       sha256: DEMO_PROJECT_SHA256,
       savedAt: new Date().toISOString(),
-      blob,
+      // WebKit needs bytes; reuse the buffer already read for checksum verification.
+      blob: useBufferStorage() ? verifiedBytes : blob,
     };
     const tx = db.transaction(CACHE_STORE, 'readwrite');
     tx.objectStore(CACHE_STORE).put(record, CACHE_KEY);
@@ -189,7 +195,7 @@ async function downloadArchive(onProgress?: DemoDownloadProgress, signal?: Abort
   }
 
   onProgress?.(blob.size, blob.size);
-  await writeCachedArchive(blob);
+  await writeCachedArchive(blob, buffer);
   return blob;
 }
 

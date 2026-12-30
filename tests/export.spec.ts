@@ -53,6 +53,10 @@ test.beforeEach(async ({ page }) => {
     await store.writePageDoc(doc);
     history.replaceState(null, '', '#/V/C/1/compare');
   }, Array.from(archive));
+  // Hydrate the workspace through the running application. A direct test import
+  // and the app may have distinct Vite module URLs after a dependency changes.
+  await page.reload();
+  await expect(page.locator('.notes-sub')).toContainText('Page 1');
 });
 
 async function renderHtml(page: Page, options: Partial<ExportConfig>) {
@@ -149,8 +153,6 @@ test('the page, panel and collage PNGs paint only the marks belonging to their l
 });
 
 test('a language found only on another page never falls back to Japanese in the PNG actions', async ({ page }) => {
-  await page.reload();
-  await expect(page.locator('.notes-sub')).toContainText('Page 1');
   await page.keyboard.press('e');
   const dialog = page.locator('.export-modal');
   await expect(dialog.locator('.lang-chip')).toHaveCount(2);
